@@ -3,7 +3,7 @@
 import { useState, type FormEvent } from "react";
 import Icon from "./icons";
 import { dateLabel, money, statuses, timeLabel } from "./presentation";
-import type { ActivityEntry, Decision, Invoice, Status } from "./types";
+import type { ActivityEntry, Decision, Invoice, Review, Status } from "./types";
 
 export function StatusBadge({ status }: { status: Status }) {
   const { label, color } = statuses[status];
@@ -28,19 +28,25 @@ export function Timeline({ entries }: { entries: ActivityEntry[] }) {
 }
 
 export function InvoiceDetail({
-  invoice, onClose, onDecision,
+  invoice, review, onClose, onDecision,
 }: {
   invoice: Invoice;
+  review?: Review;
   onClose?: () => void;
   onDecision?: (id: string, decision: Decision) => Promise<void>;
 }) {
   const outstanding = invoice.outstanding ?? invoice.amount;
   const history = invoice.history ?? [];
+  const reply = review?.reply ?? invoice.reply;
+  const reason = review?.reason ?? invoice.reason;
+  const claimedAmount = review?.claimedAmount ?? invoice.claimedAmount;
+  const promisedAmount = review?.promiseAmount ?? invoice.promisedAmount;
+  const promisedDate = review?.promiseDate ?? invoice.promisedDate;
   return (
     <section className="surface detail" aria-label="Invoice details">
       <header className="detail-header">
         <div>
-          <div className="detail-reference"><span>{invoice.id}</span><StatusBadge status={invoice.status} /></div>
+          <div className="detail-reference"><span>{invoice.invoiceNumber}</span><StatusBadge status={review?.status ?? invoice.status} /></div>
           <h2>{invoice.customer}</h2>
         </div>
         {onClose && <button type="button" className="icon-button" onClick={onClose} aria-label="Close invoice details"><Icon name="close" size={18} /></button>}
@@ -48,17 +54,17 @@ export function InvoiceDetail({
       <dl className="invoice-facts">
         <div><dt>Outstanding</dt><dd className="money">{money(outstanding)}</dd></div>
         <div><dt>Due date</dt><dd>{dateLabel(invoice.due)}</dd></div>
-        {invoice.claimedAmount !== undefined && <div><dt>Claimed payment</dt><dd className="money">{money(invoice.claimedAmount)}</dd></div>}
-        {invoice.promisedAmount !== undefined && <div><dt>Promised amount</dt><dd className="money">{money(invoice.promisedAmount)}</dd></div>}
-        {invoice.promisedDate && <div><dt>Promised date</dt><dd>{dateLabel(invoice.promisedDate)}</dd></div>}
-        {invoice.nextAction && <div><dt>Next action</dt><dd>{invoice.nextAction}</dd></div>}
+        {claimedAmount != null && <div><dt>Claimed payment</dt><dd className="money">{money(claimedAmount)}</dd></div>}
+        {promisedAmount != null && <div><dt>Promised amount</dt><dd className="money">{money(promisedAmount)}</dd></div>}
+        {promisedDate && <div><dt>Promised date</dt><dd>{dateLabel(promisedDate)}</dd></div>}
+        {invoice.nextAction && <div><dt>Next action</dt><dd>{timeLabel(invoice.nextAction)}</dd></div>}
       </dl>
       <div className="detail-section">
         <h3>Customer reply</h3>
-        {invoice.reply ? <blockquote>{invoice.reply}</blockquote> : <p className="muted">No customer reply recorded.</p>}
-        {invoice.reason && <><h3>Agent assessment</h3><p>{invoice.reason}</p></>}
+        {reply ? <blockquote>{reply}</blockquote> : <p className="muted">No customer reply recorded.</p>}
+        {reason && <><h3>Agent assessment</h3><p>{reason}</p></>}
       </div>
-      <DecisionControls key={invoice.id + invoice.status} invoice={invoice} onDecision={onDecision} />
+      {review && <DecisionControls key={review.id} invoice={invoice} review={review} onDecision={onDecision} />}
       <div className="detail-section">
         <h3>Invoice history</h3>
         {history.length ? <Timeline entries={history} /> : <p className="muted">No invoice activity recorded.</p>}
@@ -67,22 +73,27 @@ export function InvoiceDetail({
   );
 }
 
-function DecisionControls({ invoice, onDecision }: {
+function DecisionControls({ invoice, review, onDecision }: {
   invoice: Invoice;
+  review: Review;
   onDecision?: (id: string, decision: Decision) => Promise<void>;
 }) {
-  const [form, setForm] = useState<"close" | "partial" | null>(null);
+  const [form, setForm] = useState<"close" | "partial" | "allocate" | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const outstanding = invoice.outstanding ?? invoice.amount;
-  const canConfirmPartial = outstanding > 0.01;
+  const candidates = review.allocationCandidates ?? [];
+  const requiresAllocation = candidates.length > 1;
+  const canConfirmFull = review.claimedAmount == null || review.claimedAmount === outstanding;
+  const canConfirmPartial = !requiresAllocation && outstanding > 0.01 &&
+    (review.claimedAmount == null || review.claimedAmount < outstanding);
 
   async function submit(decision: Decision) {
     if (!onDecision || pending) return;
     setError("");
     setPending(true);
     try {
-      await onDecision(invoice.id, decision);
+      await onDecision(review.id, decision);
       setForm(null);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "The decision could not be saved.");
@@ -103,17 +114,32 @@ function DecisionControls({ invoice, onDecision }: {
       void submit({ action: "close", note });
       return;
     }
+    if (form === "allocate") {
+      const allocations = candidates.flatMap((candidate) => {
+        const amount = Number(fields.get(candidate.invoiceId));
+        return amount > 0 ? [{ invoiceId: candidate.invoiceId, amount: amount.toFixed(2) }] : [];
+      });
+      const allocatedCents = allocations.reduce((total, allocation) => total + Math.round(Number(allocation.amount) * 100), 0);
+      if (!allocations.length || (review.claimedAmount != null && allocatedCents !== Math.round(review.claimedAmount * 100))) {
+        setError(review.claimedAmount == null ? "Enter at least one amount received." : "Allocate the full claimed receipt across the invoices.");
+        return;
+      }
+      void submit({ action: "confirm_payment", allocations });
+      return;
+    }
     const amount = Number(fields.get("amount"));
     if (!Number.isFinite(amount) || amount <= 0 || amount >= outstanding) {
       setError("Enter a received amount smaller than the outstanding balance.");
       return;
     }
-    const promisedDate = String(fields.get("promisedDate") ?? "");
-    void submit({ action: "confirm_partial_payment", amount, promisedDate: promisedDate || undefined });
+    if (review.claimedAmount != null && Math.round(amount * 100) !== Math.round(review.claimedAmount * 100)) {
+      setError("Enter the amount recorded on the payment claim.");
+      return;
+    }
+    void submit({ action: "confirm_partial_payment", amount: amount.toFixed(2) });
   }
 
-  const { status } = invoice;
-  if (status !== "PAYMENT_REVIEW" && status !== "DISPUTED" && status !== "PROMISE_OVERDUE" && status !== "NO_REPLY" && status !== "NO_ACTIONABLE_REPLY") return null;
+  const { status } = review;
   const blocked = !onDecision || pending;
   return (
     <div className="detail-section decisions">
@@ -123,7 +149,14 @@ function DecisionControls({ invoice, onDecision }: {
         <div className="decision-buttons">
           {status === "PAYMENT_REVIEW" ? (
             <>
-              <button type="button" className="button primary" disabled={blocked} onClick={() => void submit({ action: "confirm_payment" })}>Confirm full payment</button>
+              {(requiresAllocation || canConfirmFull) && <button type="button" className="button primary" disabled={blocked} onClick={() => {
+                if (requiresAllocation) {
+                  setForm("allocate");
+                  setError("");
+                } else {
+                  void submit({ action: "confirm_payment" });
+                }
+              }}>{requiresAllocation ? "Allocate payment" : "Confirm full payment"}</button>}
               {canConfirmPartial && <button type="button" className="button" disabled={blocked} onClick={() => { setForm("partial"); setError(""); }}>Record partial payment</button>}
               <button type="button" className="button" disabled={blocked} onClick={() => void submit({ action: "payment_not_received" })}>Payment not received</button>
             </>
@@ -139,14 +172,18 @@ function DecisionControls({ invoice, onDecision }: {
         <form onSubmit={submitForm} className="decision-form">
           {form === "close" ? (
             <label>Closing note<textarea name="note" required rows={3} disabled={pending} /></label>
-          ) : (
+          ) : form === "allocate" ? (
             <>
-              <label>Amount received (INR)<input name="amount" type="number" min="0.01" step="0.01" max={Math.round(outstanding * 100 - 1) / 100} defaultValue={invoice.claimedAmount && invoice.claimedAmount < outstanding ? invoice.claimedAmount : undefined} required disabled={pending} /></label>
-              <label>Remaining balance promised date (optional)<input name="promisedDate" type="date" defaultValue={invoice.promisedDate} disabled={pending} /></label>
+              <p className="muted">Enter the amount received against each invoice.</p>
+              {candidates.map((candidate) => (
+                <label key={candidate.invoiceId}>{candidate.invoiceNumber} · {money(candidate.outstanding)} outstanding<input name={candidate.invoiceId} type="number" min="0" step="0.01" max={candidate.outstanding} disabled={pending} /></label>
+              ))}
             </>
+          ) : (
+            <label>Amount received (INR)<input name="amount" type="number" min="0.01" step="0.01" max={Math.round(outstanding * 100 - 1) / 100} defaultValue={review.claimedAmount ?? undefined} required disabled={pending} /></label>
           )}
           <div className="decision-buttons">
-            <button type="submit" className="button primary" disabled={blocked}>{form === "close" ? "Close invoice" : "Confirm partial payment"}</button>
+            <button type="submit" className="button primary" disabled={blocked}>{form === "close" ? "Close invoice" : form === "allocate" ? "Confirm allocation" : "Confirm partial payment"}</button>
             <button type="button" className="button" disabled={pending} onClick={() => { setForm(null); setError(""); }}>Cancel</button>
           </div>
         </form>

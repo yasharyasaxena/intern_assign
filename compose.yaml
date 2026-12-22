@@ -3,6 +3,20 @@ x-backend: &backend
   build: ./backend
   environment:
     DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://followup:followup@postgres:5432/followup}
+    EMAIL_MODE: ${EMAIL_MODE:-disabled}
+    EMAIL_FROM: ${EMAIL_FROM:-}
+    INBOUND_DOMAIN: ${INBOUND_DOMAIN:-}
+    TEST_INBOX_MAP: ${TEST_INBOX_MAP:-}
+    RESEND_API_KEY: ${RESEND_API_KEY:-}
+    RESEND_RECEIVING_API_KEY: ${RESEND_RECEIVING_API_KEY:-}
+    RESEND_WEBHOOK_SECRET: ${RESEND_WEBHOOK_SECRET:-}
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+    PLAYBOOK_DAY_SECONDS: ${PLAYBOOK_DAY_SECONDS:-60}
+    FINAL_GRACE_DAYS: ${FINAL_GRACE_DAYS:-1}
+    EMAIL_DAILY_LIMIT: ${EMAIL_DAILY_LIMIT:-100}
+    EMAIL_REQUESTS_PER_SECOND: ${EMAIL_REQUESTS_PER_SECOND:-2}
+    SCHEDULER_INTERVAL_SECONDS: ${SCHEDULER_INTERVAL_SECONDS:-5}
   volumes:
     - ./followup-agent-assignment/followup-agent-assignment/invoices.csv:/data/invoices.csv:ro
     - ./followup-agent-assignment/followup-agent-assignment/playbook.json:/data/playbook.json:ro
@@ -52,6 +66,8 @@ services:
 
   frontend:
     build: ./frontend
+    environment:
+      BACKEND_URL: http://backend:8000
     ports:
       - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
     healthcheck:

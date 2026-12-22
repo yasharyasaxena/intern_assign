@@ -1,5 +1,5 @@
-import Workspace from "./workspace";
+import WorkspaceClient from "./workspace-client";
 
 export default function Page() {
-  return <Workspace />;
+  return <WorkspaceClient />;
 }

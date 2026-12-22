@@ -22,6 +22,7 @@ class InvoiceStatus(StrEnum):
     PAYMENT_REVIEW = "PAYMENT_REVIEW"
     PROMISE_OVERDUE = "PROMISE_OVERDUE"
     NO_REPLY = "NO_REPLY"
+    NO_ACTIONABLE_REPLY = "NO_ACTIONABLE_REPLY"
     PAID = "PAID"
     CLOSED = "CLOSED"
 
@@ -80,6 +81,7 @@ class Invoice(Base):
     chase_cycle: Mapped[int] = mapped_column(server_default="0")
     chasing_started_at: Mapped[Timestamp | None]
     next_action_at: Mapped[Timestamp | None]
+    reply_token: Mapped[str | None] = mapped_column(sa.String(64), unique=True)
     created_at: Mapped[CreatedAt]
 
 
@@ -96,6 +98,14 @@ class FollowupCycle(Base):
     cycle_number: Mapped[int]
     started_at: Mapped[CreatedAt]
     ended_at: Mapped[Timestamp | None]
+    playbook_snapshot: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+
+class AutomationSettings(Base):
+    __tablename__ = "automation_settings"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    paused: Mapped[bool] = mapped_column(server_default=sa.false())
 
 
 class InboundEvent(Base):
@@ -109,6 +119,8 @@ class InboundEvent(Base):
     received_at: Mapped[CreatedAt]
     processed_at: Mapped[Timestamp | None]
     last_error: Mapped[str | None] = mapped_column(sa.Text)
+    attempts: Mapped[int] = mapped_column(server_default="0")
+    available_at: Mapped[CreatedAt]
 
 
 class EmailMessage(Base):

@@ -9,6 +9,13 @@ __pycache__/
 .uv-cache/
 .npm-cache/
 .tools/
+.verify-pg/
+.cloudflared/
+cloudflared.local.yml
+cloudflared.local.yaml
+*.local.json
+evaluation-results/
+*.log
 .coverage
 htmlcov/
 node_modules/

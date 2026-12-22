@@ -13,6 +13,7 @@ export interface ActivityEntry {
 
 export interface Invoice {
   id: string;
+  invoiceNumber: string;
   customer: string;
   amount: number;
   status: Status;
@@ -29,7 +30,38 @@ export interface Invoice {
   history?: ActivityEntry[];
 }
 
+export type ReviewStatus = "PAYMENT_REVIEW" | "DISPUTED" | "PROMISE_OVERDUE" | "NO_REPLY" | "NO_ACTIONABLE_REPLY";
+
+export interface Review {
+  id: string;
+  invoiceId: string;
+  status: ReviewStatus;
+  reason: string;
+  createdAt?: string;
+  reply?: string | null;
+  claimedAmount?: number | null;
+  allocationCandidates?: { invoiceId: string; invoiceNumber: string; outstanding: number }[];
+  promiseDate?: string | null;
+  promiseAmount?: number | null;
+}
+
+export interface WorkspaceData {
+  invoices: Invoice[];
+  activity: ActivityEntry[];
+  reviews: Review[];
+}
+
+export interface AutomationStatus {
+  paused: boolean;
+  ready: number;
+  chasing: number;
+  configured: boolean;
+  configurationError?: string | null;
+  capacityWarning?: string | null;
+}
+
 export type Decision =
-  | { action: "confirm_payment" | "payment_not_received" | "resolve_dispute" | "resume" }
+  | { action: "confirm_payment"; allocations?: { invoiceId: string; amount: string }[] }
+  | { action: "payment_not_received" | "resolve_dispute" | "resume" }
   | { action: "close"; note: string }
-  | { action: "confirm_partial_payment"; amount: number; promisedDate?: string };
+  | { action: "confirm_partial_payment"; amount: string };

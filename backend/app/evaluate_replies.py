@@ -1,0 +1,258 @@
+"""Evaluate classification with pre-matched fixtures and a fixed receipt date."""
+
+import argparse
+import csv
+import json
+import os
+import re
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+
+from app.classifier import ClassificationError, classify_reply, validate_analysis
+
+REFERENCE_TIME = "2026-12-22T12:00:00+05:30"
+FIXTURE_DIR = Path(__file__).resolve().parents[2] / (
+    "followup-agent-assignment/followup-agent-assignment"
+)
+HEADINGS = re.compile(r"^\s*(\d+)\.\s+\*\*(.*)\*\*\s*$", re.MULTILINE)
+INVOICE_NO = re.compile(r"\bINV-\d+\b")
+
+# p = firm promise, d = dispute, c = claimed payment, o = other.
+# A promise can be recognized before its due date or allocation is known.
+INTENT_LABELS = (
+    "p",
+    "p",
+    "d",
+    "c",
+    "c",
+    "o",
+    "d",
+    "p",
+    "o",
+    "o",
+    "p",
+    "c",
+    "d",
+    "p",
+    "o",
+    "d",
+    "p",
+    "o",
+    "c",
+    "o",
+    "cp",
+    "o",
+    "d",
+    "c",
+    "o",
+    "o",
+    "o",
+    "c",
+    "o",
+    "c",
+    "p",
+    "cp",
+    "d",
+    "o",
+    "o",
+    "p",
+    "d",
+    "p",
+    "c",
+    "o",
+    "p",
+)
+INTENT_NAMES = {
+    "p": "promise_to_pay",
+    "d": "dispute",
+    "c": "payment_claim",
+    "o": "other",
+}
+CLAIMS = {19: "40670", 21: "200000", 32: "167610"}
+PROMISE_DATES = {
+    1: {"2026-12-30"},
+    8: {"2026-12-25"},
+    11: {"2027-01-05"},
+    14: {"2026-12-23"},
+    17: {"2026-12-31"},
+    21: {"2026-12-31"},
+    31: {"2027-01-02"},
+    36: {"2026-12-24"},
+    41: {"2026-12-28", "2027-01-10"},
+}
+
+
+@dataclass(frozen=True)
+class Case:
+    number: int
+    body: str
+    candidates: list[dict]
+    expected_intents: set[str]
+
+    @property
+    def invoice_numbers(self) -> set[str]:
+        return {candidate["invoice_no"] for candidate in self.candidates}
+
+
+def load_cases(samples: Path, invoices_csv: Path) -> list[Case]:
+    with invoices_csv.open(encoding="utf-8-sig", newline="") as source:
+        amounts = {
+            row["invoice_no"]: row["amount_inr"] for row in csv.DictReader(source)
+        }
+    document = samples.read_text(encoding="utf-8-sig")
+    headings = list(HEADINGS.finditer(document))
+    if [int(heading[1]) for heading in headings] != list(
+        range(1, len(INTENT_LABELS) + 1)
+    ):
+        raise ValueError("Expected numbered reply samples 1 through 41")
+    cases = []
+    for index, (heading, expected) in enumerate(
+        zip(headings, INTENT_LABELS, strict=True)
+    ):
+        end = (
+            headings[index + 1].start() if index + 1 < len(headings) else len(document)
+        )
+        lines = document[heading.end() : end].splitlines()
+        body = "\n".join(
+            line.lstrip()[1:].lstrip()
+            for line in lines
+            if line.lstrip().startswith(">")
+        )
+        numbers = INVOICE_NO.findall(heading[2])
+        if not body or not numbers:
+            raise ValueError(f"Sample {heading[1]} has no reply or invoice context")
+        cases.append(
+            Case(
+                int(heading[1]),
+                body,
+                [
+                    {
+                        "invoice_no": number,
+                        "status": "CHASING",
+                        "outstanding": amounts[number],
+                    }
+                    for number in numbers
+                ],
+                {INTENT_NAMES[intent] for intent in expected},
+            )
+        )
+    return cases
+
+
+def grade(case: Case, prediction: dict) -> dict:
+    analysis = validate_analysis(prediction, case.invoice_numbers)
+    entries = analysis["invoices"]
+    intents = {entry["intent"] for entry in entries}
+    result = {
+        "id": case.number,
+        "intents_match": intents == case.expected_intents,
+        "targets_match": {entry["invoice_no"] for entry in entries}
+        == case.invoice_numbers,
+        "expected_intents": sorted(case.expected_intents),
+        "predicted_intents": sorted(intents),
+    }
+    if case.number in CLAIMS:
+        amount = analysis["claimed_amount"]
+        result["claim_amount_matches"] = amount is not None and (
+            Decimal(amount) == Decimal(CLAIMS[case.number])
+        )
+    if case.number in PROMISE_DATES:
+        dates = {
+            promise["date"]
+            for entry in entries
+            for promise in entry["promises"]
+            if promise["date"]
+        }
+        result["promise_dates_match"] = dates == PROMISE_DATES[case.number]
+    return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--samples", type=Path, default=FIXTURE_DIR / "sample_replies.md"
+    )
+    parser.add_argument("--invoices", type=Path, default=FIXTURE_DIR / "invoices.csv")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--predictions",
+        type=Path,
+        help="Grade a JSON object mapping sample IDs to reply analyses",
+    )
+    mode.add_argument(
+        "--live",
+        action="store_true",
+        help="Send all 41 fixture replies to the configured OpenAI model",
+    )
+    args = parser.parse_args()
+    if args.live and not os.getenv("OPENAI_API_KEY"):
+        parser.error("--live requires OPENAI_API_KEY")
+    cases = load_cases(args.samples, args.invoices)
+    if not args.predictions and not args.live:
+        print(
+            json.dumps(
+                {
+                    "receipt_time": REFERENCE_TIME,
+                    "cases": [
+                        {
+                            "id": case.number,
+                            "candidates": case.candidates,
+                            "expected_intents": sorted(case.expected_intents),
+                        }
+                        for case in cases
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return
+    predictions = (
+        json.loads(args.predictions.read_text(encoding="utf-8-sig"))
+        if args.predictions
+        else {}
+    )
+    if not isinstance(predictions, dict):
+        parser.error("--predictions must contain a JSON object keyed by sample ID")
+    results = []
+    for case in cases:
+        try:
+            if args.live:
+                _, prediction = classify_reply(
+                    body=case.body,
+                    subject="",
+                    received_local=REFERENCE_TIME,
+                    invoices=case.candidates,
+                )
+            else:
+                prediction = predictions[str(case.number)]
+            results.append(grade(case, prediction))
+        except (KeyError, ClassificationError) as exc:
+            results.append({"id": case.number, "error": str(exc)})
+    names = (
+        "intents_match",
+        "targets_match",
+        "claim_amount_matches",
+        "promise_dates_match",
+    )
+    print(
+        json.dumps(
+            {
+                "receipt_time": REFERENCE_TIME,
+                "cases": results,
+                "summary": {
+                    name: {
+                        "passed": sum(item.get(name) is True for item in results),
+                        "graded": sum(name in item for item in results),
+                    }
+                    for name in names
+                },
+                "errors": sum("error" in item for item in results),
+            },
+            indent=2,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

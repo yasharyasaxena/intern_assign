@@ -4,6 +4,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 from alembic import command
@@ -160,3 +162,98 @@ class PostgresImportTests(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count(Customer.id))), 20)
             self.assertEqual(session.scalar(select(func.count(Invoice.id))), 43)
             self.assertEqual(session.scalar(select(func.count(ActivityLog.id))), 43)
+
+    def test_mixed_reply_preserves_remaining_promise_after_payment(self) -> None:
+        from app.lifecycle import Conflict, apply_reply, expire_promises, resolve
+        from app.models import PaymentAllocation, PaymentPromise, ReviewTask
+
+        import_invoices(FIXTURE, self.engine)
+        now = datetime(2026, 12, 22, 10, tzinfo=UTC)
+        with Session(self.engine) as session, session.begin():
+            invoice = session.scalar(select(Invoice).where(Invoice.invoice_no == "INV-121"))
+            invoice.status = InvoiceStatus.CHASING
+            message = EmailMessage(
+                direction="INBOUND", customer_id=invoice.customer_id,
+                sender="controlled@sender.example", recipients=["agent@inbox.example"],
+                subject="Payment update", body="Paid INR 200000. Balance by month end.",
+                occurred_at=now,
+            )
+            session.add(message)
+            session.flush()
+            apply_reply(session, message, {
+                "claimed_amount": "200000",
+                "invoices": [
+                    {"invoice_no": "INV-121", "intent": "payment_claim"},
+                    {"invoice_no": "INV-121", "intent": "promise_to_pay",
+                     "promises": [{"amount": "remaining", "date": "2026-12-31"}]},
+                ],
+            })
+            self.assertEqual(invoice.status, InvoiceStatus.PAYMENT_REVIEW)
+            self.assertEqual(invoice.paid_amount_inr, Decimal("0"))
+            task_id = session.scalar(select(ReviewTask.id))
+            invoice_id = invoice.id
+
+        decision = SimpleNamespace(action="confirm_payment", note=None, amount=None, allocations=None)
+        with Session(self.engine) as session, session.begin():
+            resolve(session, task_id, decision, now)
+            invoice = session.get(Invoice, invoice_id)
+            self.assertEqual(invoice.status, InvoiceStatus.PROMISED)
+            self.assertEqual(invoice.paid_amount_inr, Decimal("200000"))
+            promise = session.scalar(select(PaymentPromise))
+            self.assertEqual(promise.status, "ACTIVE")
+            self.assertEqual(promise.amount_inr, Decimal("170900"))
+            self.assertEqual(session.scalar(select(func.count(PaymentAllocation.id))), 1)
+
+        with Session(self.engine) as session, self.assertRaises(Conflict):
+            resolve(session, task_id, decision, now)
+
+        expire_promises(datetime(2027, 1, 1, 0, tzinfo=UTC))
+        with Session(self.engine) as session:
+            self.assertEqual(session.get(Invoice, invoice_id).status, InvoiceStatus.PROMISE_OVERDUE)
+            task = session.scalar(select(ReviewTask).where(ReviewTask.status == "OPEN"))
+            self.assertEqual(task.kind, "PROMISE_OVERDUE")
+
+    def test_inbound_event_replay_does_not_duplicate_dispute(self) -> None:
+        from app.inbound import _persist_webhook, tick
+        from app.models import Dispute, InboundEvent, ReplyAnalysis
+
+        import_invoices(FIXTURE, self.engine)
+        token = "9a0b45ec109843a4abcadc6e8b3eca32"
+        recipient = f"invoice-{token}@incoming.controlled.site"
+        with Session(self.engine) as session, session.begin():
+            invoice = session.scalar(select(Invoice).where(Invoice.invoice_no == "INV-103"))
+            invoice.status = InvoiceStatus.CHASING
+            invoice.reply_token = token
+            invoice_id = invoice.id
+        email = {
+            "email_id": "verification-email-id",
+            "from": "reviewer@controlled.site",
+            "to": [recipient],
+            "subject": "Received damaged goods",
+            "text": "INV-103 is disputed due to damage.",
+        }
+        result = {
+            "invoices": [{"invoice_no": "INV-103", "intent": "dispute",
+                          "promises": [], "dispute_reason": "Goods arrived damaged"}],
+            "claimed_amount": None,
+            "payment_reference": None,
+        }
+        with (
+            patch.dict(os.environ, {
+                "TEST_INBOX_MAP": '{"Kaveri Steel Works":"reviewer@controlled.site"}',
+                "INBOUND_DOMAIN": "incoming.controlled.site",
+            }),
+            patch("app.inbound._retrieve", return_value=email) as retrieve,
+            patch("app.inbound.classify_reply", return_value=("test-provider", result)) as classify,
+        ):
+            _persist_webhook("verification-event-id", email)
+            _persist_webhook("verification-event-id", email)
+            tick()
+            tick()
+            self.assertEqual(retrieve.call_count, 1)
+            self.assertEqual(classify.call_count, 1)
+        with Session(self.engine) as session:
+            self.assertEqual(session.get(Invoice, invoice_id).status, InvoiceStatus.DISPUTED)
+            self.assertEqual(session.scalar(select(func.count(Dispute.id))), 1)
+            self.assertEqual(session.scalar(select(func.count(ReplyAnalysis.id))), 1)
+            self.assertEqual(session.scalar(select(func.count(InboundEvent.id))), 1)
