@@ -1,0 +1,64 @@
+x-backend: &backend
+  image: followup-agent-backend:local
+  build: ./backend
+  environment:
+    DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://followup:followup@postgres:5432/followup}
+  volumes:
+    - ./followup-agent-assignment/followup-agent-assignment/invoices.csv:/data/invoices.csv:ro
+    - ./followup-agent-assignment/followup-agent-assignment/playbook.json:/data/playbook.json:ro
+    - ./followup-agent-assignment/followup-agent-assignment/sample_replies.md:/data/sample_replies.md:ro
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-followup}
+      POSTGRES_USER: ${POSTGRES_USER:-followup}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-followup}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  migrate:
+    <<: *backend
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    <<: *backend
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=4).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    <<: *backend
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(response => { if (!response.ok) process.exitCode = 1 }).catch(() => { process.exitCode = 1 })"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:
