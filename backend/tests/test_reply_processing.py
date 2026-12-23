@@ -1,8 +1,12 @@
 import base64
 import hmac
+import io
+import json
+import os
 import unittest
+from unittest.mock import patch
 
-from app.classifier import ClassificationError, validate_analysis
+from app.classifier import ClassificationError, classifier_identity, classify_reply, validate_analysis
 
 
 def _result(invoice_no: str, *intents: str) -> dict:
@@ -24,6 +28,58 @@ def _result(invoice_no: str, *intents: str) -> dict:
 
 
 class ClassifierTests(unittest.TestCase):
+    @staticmethod
+    def classify():
+        return classify_reply(
+            body="Paid yesterday.", subject="INV-121",
+            received_local="2026-12-22T12:00:00+05:30",
+            invoices=[{"invoice_no": "INV-121", "outstanding": "200000.00"}],
+        )
+
+    def test_ollama_requests_a_schema_without_requiring_cloud_credentials(self) -> None:
+        result = _result("INV-121", "payment_claim")
+        response = {"done": True, "done_reason": "stop", "message": {"content": json.dumps(result)}}
+        with patch.dict(os.environ, {}, clear=True), patch("app.classifier.build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
+            self.assertEqual(self.classify(), ("ollama:qwen2.5:7b", result))
+            request = opener.return_value.open.call_args.args[0]
+            payload = json.loads(request.data)
+            self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/chat")
+            self.assertFalse(payload["stream"])
+            self.assertEqual(payload["format"]["type"], "object")
+
+    def test_gemini_uses_native_api_and_ignores_thought_parts(self) -> None:
+        result = _result("INV-121", "payment_claim")
+        response = {"candidates": [{"finishReason": "STOP", "content": {"parts": [
+            {"thought": True, "text": "ignored"}, {"text": json.dumps(result)},
+        ]}}]}
+        with (
+            patch.dict(os.environ, {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "test-key"}, clear=True),
+            patch("app.classifier.build_opener") as opener,
+        ):
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
+            self.assertEqual(self.classify(), ("gemini:gemini-3.1-flash-lite", result))
+            request = opener.return_value.open.call_args.args[0]
+            self.assertTrue(request.full_url.endswith("/gemini-3.1-flash-lite:generateContent"))
+            self.assertEqual(request.get_header("X-goog-api-key"), "test-key")
+            generation = json.loads(request.data)["generationConfig"]
+            self.assertEqual(generation["responseMimeType"], "application/json")
+            self.assertIn("responseJsonSchema", generation)
+
+    def test_gemini_without_key_fails_before_calling_provider(self) -> None:
+        with (
+            patch.dict(os.environ, {"LLM_PROVIDER": "gemini"}, clear=True),
+            patch("app.classifier.build_opener") as opener,
+            self.assertRaisesRegex(ClassificationError, "GEMINI_API_KEY"),
+        ):
+            self.classify()
+        opener.assert_not_called()
+
+    def test_unknown_provider_is_rejected(self) -> None:
+        with patch.dict(os.environ, {"LLM_PROVIDER": "unavailable"}, clear=True):
+            with self.assertRaisesRegex(ClassificationError, "ollama or gemini"):
+                classifier_identity()
+
     def test_validates_mixed_intents_and_installments(self) -> None:
         result = _result("INV-121", "payment_claim", "promise_to_pay")
         self.assertEqual(validate_analysis(result, {"INV-121"}), result)

@@ -6,12 +6,14 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.db import get_engine
 from app.inbound import router as inbound_router
+from app.operations import router as operations_router
 from app.workspace import router as workspace_router
 
 
 app = FastAPI(title="Follow-Up Agent API")
 app.include_router(inbound_router)
 app.include_router(workspace_router)
+app.include_router(operations_router)
 logger = logging.getLogger(__name__)
 
 

@@ -23,6 +23,17 @@ Compose uses local defaults. To change them, run `Copy-Item .env.example .env` a
 
 Stop the services with `docker compose down`.
 
+## Choose a reply classifier
+
+Copy `.env.example` to `.env` if you have not already done so. Choose one provider and restart Compose after changing it. Replies stay on the Ollama instance you configure when using the Ollama option. The Gemini option sends reply text and the matched invoice context to Google's Gemini API.
+
+| Provider | Settings |
+| --- | --- |
+| Ollama (default) | Set `LLM_PROVIDER=ollama`. Start Ollama on the host and run `ollama pull qwen2.5:7b`. Compose uses `OLLAMA_BASE_URL=http://host.docker.internal:11434` by default on Docker Desktop. For a backend running directly on the same host as Ollama, use `http://127.0.0.1:11434`. [Ollama chat API](https://docs.ollama.com/api/chat) |
+| Gemini | Set `LLM_PROVIDER=gemini` and add `GEMINI_API_KEY`. The default `GEMINI_MODEL` is `gemini-3.1-flash-lite`. [Gemini API reference](https://ai.google.dev/api/generate-content) |
+
+Override `OLLAMA_MODEL` or `GEMINI_MODEL` to use another model with structured JSON support. The worker validates the output before applying invoice rules. It does not switch providers automatically when a request fails.
+
 ## Architecture
 
 - `backend/app` contains FastAPI, the CSV importer, the playbook scheduler, the signed email webhook, and the invoice lifecycle. The worker handles incoming replies and expired promises before processing queued sends.
@@ -32,7 +43,7 @@ Stop the services with `docker compose down`.
 
 ## Run a live campaign
 
-1. Copy `.env.example` to `.env`. Enter a Resend-verified sender in `EMAIL_FROM`, a receiving domain in `INBOUND_DOMAIN`, and the API keys. Use a sending key for `RESEND_API_KEY` and a full-access key for `RESEND_RECEIVING_API_KEY` to retrieve received mail. Set `OPENAI_API_KEY` for classification. [Resend receiving setup](https://resend.com/blog/inbound-emails) · [Resend API key permissions](https://resend.com/docs/dashboard/api-keys/permissions)
+1. Configure Ollama or Gemini above. Enter a Resend-verified sender in `EMAIL_FROM`, a receiving domain in `INBOUND_DOMAIN`, and the API keys. Use a sending key for `RESEND_API_KEY` and a full-access key for `RESEND_RECEIVING_API_KEY` to retrieve received mail. [Resend receiving setup](https://resend.com/blog/inbound-emails) · [Resend API key permissions](https://resend.com/docs/dashboard/api-keys/permissions)
 2. Set `TEST_INBOX_MAP` to a single-quoted JSON object keyed by the exact customer names in the CSV. Map all 20 names to inboxes you control. Use the mapped email address to reply to the reminder.
 3. Create a public HTTPS tunnel with an ingress rule limited to the webhook path and a final 404 rule. Add the endpoint to Resend for `email.received` events and store its signing secret in `RESEND_WEBHOOK_SECRET`. [Cloudflare Tunnel configuration](https://developers.cloudflare.com/tunnel/features/locally-managed-tunnels/configuration-file/)
 
@@ -48,7 +59,20 @@ Stop the services with `docker compose down`.
 
 The supplied playbook sends on days 0, 3, and 7. The default local timing uses 60 seconds per playbook day with one additional day after the final notice. Set `PLAYBOOK_DAY_SECONDS=86400` for real-day timing. Promise deadlines follow calendar dates in Asia/Kolkata. The 43 invoices can generate up to 129 messages per cycle, so set `EMAIL_DAILY_LIMIT` to match the provider quota. The worker spreads sends across its configured rate limit and records provider errors in Activity.
 
-Use **Needs attention** to confirm or reject payment claims, resolve disputes, resume chasing, or close an invoice with a note. Payment confirmation requires allocation when a claim covers multiple invoices. A reply can pause reminders, but only a reviewer can confirm money received. **All invoices** shows balances and progress, and **Activity** records changes and their reasons.
+Use **Needs attention** to confirm or reject payment claims, resolve disputes, resume chasing, or close an invoice with a note. Payment confirmation requires allocation when a claim covers multiple invoices. A reply can pause reminders, but only a reviewer can confirm money received.
+
+- **All invoices** shows balances, playbook progress, and the email conversation. Export CSV keeps the current search and filters.
+- **Activity** records what happened and why. Filter it to find a particular invoice or event.
+- **Automation** shows the worker heartbeat, submission count, pending replies, and jobs that need operator attention. Retrying an inbound job resumes processing the stored event. An outbound retry uses the original idempotency key and is available only while the original step is still eligible and the key is within its safe retry window.
+
+### Walk through a live campaign
+
+1. After starting, confirm that the first reminders arrive in your mapped inboxes and that the workspace shows the corresponding email submissions.
+2. Reply from a mapped inbox with a dated promise, a dispute, or a claimed payment. Use different invoices to see how each reply changes the queue and pauses that invoice's follow-ups.
+3. Resolve a dispute or reject a claim, then check the next scheduled reminder. Confirm a payment allocation and check the new balance and audit entry.
+4. Leave an invoice unanswered through the final grace period to see **No reply**. Send a simple acknowledgement on another invoice to see **No actionable reply** after its sequence finishes.
+
+The workspace uses the actual email workflow. Sample replies can be copied into test inboxes or run through the evaluation CLI.
 
 ## Validate
 
@@ -61,13 +85,25 @@ docker compose exec backend sh -c 'TEST_DATABASE_URL=$DATABASE_URL python -m uni
 
 The PostgreSQL tests create and drop their own temporary schemas.
 
+Run the browser suite against a fresh local stack with the CSV imported and `EMAIL_MODE=disabled`. From `frontend`, install dependencies and Chromium, then run the suite.
+
+```powershell
+npm install
+npx playwright-core install chromium
+npm run test:e2e
+```
+
+Set `E2E_BASE_URL` to test a workspace on another port. The default is `http://127.0.0.1:3000`.
+
+The default browser suite reads workspace data and downloads a CSV. To also test a review decision, use an isolated stack with email disabled and exactly one open dispute. Set `E2E_DISPUTE_INVOICE` to that invoice number. That test resolves the dispute and resumes the invoice in the test database.
+
 Use the supplied sample replies to inspect the 41 labelled evaluation cases locally.
 
 ```powershell
 docker compose exec backend python -m app.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv
 ```
 
-Use `--predictions <file.json>` to score saved classifier output keyed by sample number. Add `--live` to send the sample text and invoice context to OpenAI with your configured API key. The evaluation runs without touching the application database or sending email.
+Use `--predictions <file.json>` to score saved classifier output keyed by sample number. Add `--live` to run the 41 samples through your selected Ollama or Gemini model. The evaluation runs without touching the application database or sending email.
 
 To check the workspace independently with Node.js 22 and npm, run the following. Both local setup and the Docker build use `npm ci` when a lockfile is available and `npm install` otherwise.
 

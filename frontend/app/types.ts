@@ -65,3 +65,34 @@ export type Decision =
   | { action: "payment_not_received" | "resolve_dispute" | "resume" }
   | { action: "close"; note: string }
   | { action: "confirm_partial_payment"; amount: string };
+
+export interface FailedJob {
+  id: string;
+  direction: "inbound" | "outbound";
+  invoiceNumber?: string | null;
+  reason: string;
+  retryable: boolean;
+}
+
+export interface AutomationHealth {
+  worker: {
+    lastHeartbeat: string | null;
+    lastSuccess: string | null;
+    state: "online" | "offline" | "degraded";
+    lastError: string | null;
+  };
+  pendingReplies: number;
+  sentEmails: number;
+  failedInbound: number;
+  failedOutbound: number;
+  failedJobs: FailedJob[];
+}
+
+export interface InvoiceMessage {
+  id: string;
+  direction: "INBOUND" | "OUTBOUND";
+  subject: string;
+  body: string;
+  occurredAt: string;
+  deliveryStatus?: string | null;
+}

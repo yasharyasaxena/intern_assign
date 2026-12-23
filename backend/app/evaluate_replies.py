@@ -3,13 +3,12 @@
 import argparse
 import csv
 import json
-import os
 import re
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-from app.classifier import ClassificationError, classify_reply, validate_analysis
+from app.classifier import ClassificationError, classifier_identity, classify_reply, validate_analysis
 
 REFERENCE_TIME = "2026-12-22T12:00:00+05:30"
 FIXTURE_DIR = Path(__file__).resolve().parents[2] / (
@@ -183,11 +182,15 @@ def main() -> None:
     mode.add_argument(
         "--live",
         action="store_true",
-        help="Send all 41 fixture replies to the configured OpenAI model",
+        help="Evaluate all 41 fixture replies using the configured Ollama or Gemini model",
     )
     args = parser.parse_args()
-    if args.live and not os.getenv("OPENAI_API_KEY"):
-        parser.error("--live requires OPENAI_API_KEY")
+    model = None
+    if args.live:
+        try:
+            model = classifier_identity()
+        except ClassificationError as exc:
+            parser.error(str(exc))
     cases = load_cases(args.samples, args.invoices)
     if not args.predictions and not args.live:
         print(
@@ -239,6 +242,7 @@ def main() -> None:
         json.dumps(
             {
                 "receipt_time": REFERENCE_TIME,
+                "model": model,
                 "cases": results,
                 "summary": {
                     name: {

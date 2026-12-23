@@ -6,15 +6,54 @@ import re
 from datetime import date
 from decimal import Decimal
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-MODEL_DEFAULT = "gpt-4o-mini"
+OLLAMA_MODEL_DEFAULT = "qwen2.5:7b"
+GEMINI_MODEL_DEFAULT = "gemini-3.1-flash-lite"
 INTENTS = {"promise_to_pay", "dispute", "payment_claim", "other"}
 AMOUNT = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,2})?")
 
 
 class ClassificationError(RuntimeError):
     pass
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _provider_request() -> tuple[str, str, str, dict[str, str], int]:
+    provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
+    headers = {"Content-Type": "application/json"}
+    if provider == "ollama":
+        base = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/")
+        try:
+            url = urlsplit(base)
+            if (url.scheme not in {"http", "https"} or not url.hostname or url.username
+                    or url.password or url.query or url.fragment):
+                raise ValueError()
+        except ValueError as exc:
+            raise ClassificationError("OLLAMA_BASE_URL must be an HTTP(S) server URL") from exc
+        model = os.getenv("OLLAMA_MODEL", "").strip() or OLLAMA_MODEL_DEFAULT
+        return provider, model, f"{base}/api/chat", headers, 120
+    if provider == "gemini":
+        key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not key:
+            raise ClassificationError("GEMINI_API_KEY is not configured")
+        model = os.getenv("GEMINI_MODEL", "").strip() or GEMINI_MODEL_DEFAULT
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,90}", model):
+            raise ClassificationError("GEMINI_MODEL must be a model ID without the models/ prefix")
+        headers["x-goog-api-key"] = key
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        return provider, model, url, headers, 45
+    raise ClassificationError("LLM_PROVIDER must be ollama or gemini")
+
+
+def classifier_identity() -> str:
+    provider, model, _, _, _ = _provider_request()
+    return f"{provider}:{model}"
 
 
 def _object(properties: dict) -> dict:
@@ -164,53 +203,59 @@ def classify_reply(
     received_local: str,
     invoices: list[dict],
 ) -> tuple[str, dict]:
-    key = os.getenv("OPENAI_API_KEY")
-    if not key:
-        raise ClassificationError("OPENAI_API_KEY is not configured")
-    model = os.getenv("OPENAI_MODEL", MODEL_DEFAULT).strip() or MODEL_DEFAULT
+    provider, model, url, headers, timeout = _provider_request()
     contents = {
         "subject": subject[:500],
         "reply": body[:24000],
         "receipt_time_asia_kolkata": received_local,
         "invoice_candidates": invoices,
     }
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": POLICY},
-            {"role": "user", "content": json.dumps(contents, ensure_ascii=False)},
-        ],
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "invoice_reply",
-                "strict": True,
-                "schema": SCHEMA,
+    serialized = json.dumps(contents, ensure_ascii=False)
+    if provider == "ollama":
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": POLICY},
+                {"role": "user", "content": serialized},
+            ],
+            "stream": False,
+            "format": SCHEMA,
+            "options": {"temperature": 0, "num_ctx": 8192},
+        }
+    else:
+        payload = {
+            "systemInstruction": {"parts": [{"text": POLICY}]},
+            "contents": [{"role": "user", "parts": [{"text": serialized}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseJsonSchema": SCHEMA,
             },
-        },
-    }
+        }
     request = Request(
-        "https://api.openai.com/v1/chat/completions",
+        url,
         data=json.dumps(payload).encode(),
         method="POST",
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        headers=headers,
     )
     try:
-        with urlopen(request, timeout=25) as response:
+        with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
             answer = json.loads(response.read(2 * 1024 * 1024))
-        choice = answer["choices"][0]
-        message = choice["message"]
-        if choice.get("finish_reason") != "stop" or message.get("refusal"):
-            raise ClassificationError(
-                "Classifier returned an incomplete response or refusal"
-            )
-        result = json.loads(message["content"])
+        if provider == "ollama":
+            if answer.get("done") is not True or answer.get("done_reason") not in (None, "stop"):
+                raise ClassificationError("Ollama returned an incomplete response")
+            result = json.loads(answer["message"]["content"])
+        else:
+            candidates = answer.get("candidates") or []
+            if not candidates or candidates[0].get("finishReason") != "STOP":
+                raise ClassificationError("Gemini returned an incomplete or blocked response")
+            parts = candidates[0]["content"]["parts"]
+            result = json.loads("".join(part.get("text", "") for part in parts if not part.get("thought")))
     except HTTPError as exc:
         raise ClassificationError(
-            f"Classifier request failed with HTTP {exc.code}"
+            f"{provider.capitalize()} classifier request failed with HTTP {exc.code}"
         ) from exc
     except (URLError, TimeoutError) as exc:
         raise ClassificationError("Classifier request could not be completed") from exc
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise ClassificationError("Classifier returned an invalid response") from exc
-    return model, validate_analysis(result, {item["invoice_no"] for item in invoices})
+    return f"{provider}:{model}", validate_analysis(result, {item["invoice_no"] for item in invoices})

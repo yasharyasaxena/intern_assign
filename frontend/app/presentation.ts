@@ -23,6 +23,7 @@ const dateFormat = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "sh
 const timeFormat = new Intl.DateTimeFormat("en-IN", {
   day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata",
 });
+const calendarFormat = new Intl.DateTimeFormat("sv-SE", { dateStyle: "short", timeZone: "Asia/Kolkata" });
 
 export function money(amount: number) {
   return inr.format(amount);
@@ -32,11 +33,15 @@ export function dateLabel(value?: string) {
   return formatDate(dateFormat, value);
 }
 
-export function timeLabel(value?: string) {
+export function timeLabel(value?: string | null) {
   return formatDate(timeFormat, value);
 }
 
-function formatDate(formatter: Intl.DateTimeFormat, value?: string) {
+export function calendarDate(value: string) {
+  return formatDate(calendarFormat, value);
+}
+
+function formatDate(formatter: Intl.DateTimeFormat, value?: string | null) {
   if (!value) return "—";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : formatter.format(date);

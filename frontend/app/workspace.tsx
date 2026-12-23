@@ -3,8 +3,9 @@
 import { useState } from "react";
 import Icon, { type IconName } from "./icons";
 import { InvoiceDetail, StatusBadge, Timeline } from "./invoice-detail";
-import { money, statuses, timeLabel } from "./presentation";
-import type { ActivityEntry, AutomationStatus, Decision, Invoice, Review, Status } from "./types";
+import { calendarDate, money, statuses, timeLabel } from "./presentation";
+import type { ActivityEntry, AutomationHealth, AutomationStatus, Decision, FailedJob, Invoice, Review, Status } from "./types";
+import WorkerHealth from "./worker-health";
 
 const queues: { status: Status; matches: Status[]; title: string; icon: IconName }[] = [
   { status: "PAYMENT_REVIEW", matches: ["PAYMENT_REVIEW"], title: "Payment claims", icon: "card" },
@@ -22,6 +23,7 @@ const views = {
 
 type View = keyof typeof views;
 type AutomationAction = "start" | "pause" | "resume";
+type InvoiceSort = "invoice" | "amount_desc" | "due" | "customer";
 
 export interface WorkspaceProps {
   invoices?: Invoice[];
@@ -34,6 +36,9 @@ export interface WorkspaceProps {
   onDecision?: (id: string, decision: Decision) => Promise<void>;
   automation?: AutomationStatus;
   automationError?: string;
+  health?: AutomationHealth;
+  healthError?: string;
+  onRetryJob?: (job: FailedJob) => Promise<void>;
   automationPending?: AutomationAction | null;
   automationActionError?: string;
   onAutomationAction?: (action: AutomationAction) => Promise<void>;
@@ -46,12 +51,19 @@ function EmptyState({ icon, title, description }: { icon: IconName; title: strin
 export default function Workspace({
   invoices = [], activity = [], reviews = [], loading = false, connected = false,
   error, onRetry, onDecision, automation, automationError, automationPending,
-  automationActionError, onAutomationAction,
+  automationActionError, onAutomationAction, health, healthError, onRetryJob,
 }: WorkspaceProps) {
   const [view, setView] = useState<View>("attention");
   const [queue, setQueue] = useState<Status | null>(null);
+  const [queueSearch, setQueueSearch] = useState("");
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState<Status | "">("");
+  const [customer, setCustomer] = useState("");
+  const [sort, setSort] = useState<InvoiceSort>("invoice");
+  const [activitySearch, setActivitySearch] = useState("");
+  const [event, setEvent] = useState("");
+  const [fromDate, setFromDate] = useState("");
+  const [throughDate, setThroughDate] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [invoiceId, setInvoiceId] = useState<string | null>(null);
 
@@ -61,15 +73,36 @@ export default function Workspace({
     return invoice ? [{ review, invoice }] : [];
   });
   const activeQueue = queues.find((item) => item.status === queue);
-  const filteredQueue = activeQueue ? attention.filter(({ review }) => activeQueue.matches.includes(review.status)) : attention;
+  const reviewQuery = queueSearch.trim().toLowerCase();
+  const filteredQueue = attention.filter(({ review, invoice }) =>
+    (!activeQueue || activeQueue.matches.includes(review.status)) &&
+    matchesSearch(reviewQuery, invoice.customer, invoice.invoiceNumber, review.reason)
+  );
   const selection = filteredQueue.find(({ review }) => review.id === selectedId) ?? filteredQueue[0];
   const search = query.trim().toLowerCase();
+  const customers = [...new Set(invoices.map((invoice) => invoice.customer))].sort((left, right) => left.localeCompare(right));
   const filteredInvoices = invoices.filter((invoice) =>
-    (!status || invoice.status === status) &&
-    (!search || invoice.invoiceNumber.toLowerCase().includes(search) || invoice.customer.toLowerCase().includes(search))
-  );
+    (!status || invoice.status === status) && (!customer || invoice.customer === customer) &&
+    matchesSearch(search, invoice.invoiceNumber, invoice.customer)
+  ).sort((left, right) => {
+    const order = sort === "amount_desc" ? (right.outstanding ?? right.amount) - (left.outstanding ?? left.amount)
+      : sort === "due" ? left.due.localeCompare(right.due)
+      : sort === "customer" ? left.customer.localeCompare(right.customer)
+      : 0;
+    return order || left.invoiceNumber.localeCompare(right.invoiceNumber);
+  });
+  const exportFilters = new URLSearchParams({ sort });
+  if (search) exportFilters.set("q", query.trim());
+  if (status) exportFilters.set("status", status);
+  if (customer) exportFilters.set("customer", customer);
   const invoiceSelection = filteredInvoices.find((invoice) => invoice.id === invoiceId);
-  const activityList = [...activity].sort((left, right) => Date.parse(right.timestamp) - Date.parse(left.timestamp));
+  const eventTypes = [...new Set(activity.map((entry) => entry.title))].sort();
+  const activityList = activity.filter((entry) => {
+    const date = calendarDate(entry.timestamp);
+    return (!event || entry.title === event) &&
+      (!fromDate || date >= fromDate) && (!throughDate || date <= throughDate) &&
+      matchesSearch(activitySearch.trim().toLowerCase(), entry.invoiceId, entry.customer ?? "", entry.title, entry.reason);
+  }).sort((left, right) => Date.parse(right.timestamp) - Date.parse(left.timestamp));
   const current = views[view];
 
   return (
@@ -122,6 +155,9 @@ export default function Workspace({
                     <div><h2>Review queue</h2><p>{connected || invoices.length ? `${filteredQueue.length} ${filteredQueue.length === 1 ? "review" : "reviews"}` : "Awaiting invoice data"}</p></div>
                     {queue && <button type="button" className="text-button" onClick={() => setQueue(null)}>Clear filter</button>}
                   </div>
+                  <div className="list-toolbar queue-toolbar">
+                    <label className="search"><Icon name="search" size={18} /><input aria-label="Search review queue" placeholder="Search reviews" value={queueSearch} onChange={(change) => setQueueSearch(change.target.value)} /></label>
+                  </div>
                   {filteredQueue.length ? (
                     <ul className="queue-list">
                       {filteredQueue.map(({ review, invoice }) => (
@@ -139,7 +175,7 @@ export default function Workspace({
                       ))}
                     </ul>
                   ) : (
-                    <EmptyState icon="inbox" title={loading ? "Loading the review queue" : connected ? "No invoices to review" : "Review queue unavailable"} description={connected ? "Invoices that require a decision will appear here." : "The review queue will populate when the agent is connected."} />
+                    <EmptyState icon="inbox" title={loading ? "Loading the review queue" : connected ? (reviewQuery || activeQueue ? "No matching reviews" : "No invoices to review") : "Review queue unavailable"} description={connected ? (reviewQuery || activeQueue ? "Change the search or review reason to see other results." : "Invoices that require a decision will appear here.") : "The review queue will populate when the agent is connected."} />
                   )}
                 </section>
                 {selection ? <InvoiceDetail invoice={selection.invoice} review={selection.review} onDecision={onDecision} /> : (
@@ -156,11 +192,22 @@ export default function Workspace({
             <>
               <section className="surface invoice-list" aria-label="Invoice list">
                 <div className="list-toolbar">
-                  <label className="search"><Icon name="search" size={18} /><input aria-label="Search invoices" placeholder="Search customer or invoice" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
+                  <label className="search"><Icon name="search" size={18} /><input aria-label="Search invoices" placeholder="Search customer or invoice" maxLength={250} value={query} onChange={(event) => setQuery(event.target.value)} /></label>
                   <select aria-label="Filter by status" value={status} onChange={(event) => setStatus(event.target.value as Status | "")}>
                     <option value="">All statuses</option>
                     {Object.entries(statuses).map(([key, definition]) => <option key={key} value={key}>{definition.label}</option>)}
                   </select>
+                  <select aria-label="Filter by customer" value={customer} onChange={(change) => setCustomer(change.target.value)}>
+                    <option value="">All customers</option>
+                    {customers.map((name) => <option key={name}>{name}</option>)}
+                  </select>
+                  <select aria-label="Sort invoices" value={sort} onChange={(change) => setSort(change.target.value as InvoiceSort)}>
+                    <option value="invoice">Invoice number</option>
+                    <option value="amount_desc">Outstanding, highest first</option>
+                    <option value="due">Due date, earliest first</option>
+                    <option value="customer">Customer name</option>
+                  </select>
+                  {connected && <a className="button export-link" href={`/api/v1/invoices/export?${exportFilters}`} download>Export CSV</a>}
                 </div>
                 <div className="table-scroll">
                   <table>
@@ -189,8 +236,17 @@ export default function Workspace({
           {view === "activity" && (
             <section className="surface" aria-label="Activity log">
               <div className="section-header"><h2>Activity log</h2></div>
+              <div className="list-toolbar">
+                <label className="search"><Icon name="search" size={18} /><input aria-label="Search activity" placeholder="Search activity" value={activitySearch} onChange={(change) => setActivitySearch(change.target.value)} /></label>
+                <select aria-label="Filter activity by event" value={event} onChange={(change) => setEvent(change.target.value)}>
+                  <option value="">All events</option>
+                  {eventTypes.map((title) => <option key={title}>{title}</option>)}
+                </select>
+                <label className="date-filter">From <input aria-label="Activity from date" type="date" value={fromDate} max={throughDate || undefined} onChange={(change) => setFromDate(change.target.value)} /></label>
+                <label className="date-filter">Through <input aria-label="Activity through date" type="date" value={throughDate} min={fromDate || undefined} onChange={(change) => setThroughDate(change.target.value)} /></label>
+              </div>
               {activityList.length ? <div className="activity-list"><Timeline entries={activityList} /></div> : (
-                <EmptyState icon="activity" title={loading ? "Loading activity" : connected ? "No activity recorded" : "Activity unavailable"} description={connected ? "Reminders, customer replies, and review decisions will appear here." : "The activity log will populate when the agent is connected."} />
+                <EmptyState icon="activity" title={loading ? "Loading activity" : connected ? (activity.length ? "No matching activity" : "No activity recorded") : "Activity unavailable"} description={connected ? (activity.length ? "Change the search or event filter to see other results." : "Reminders, customer replies, and review decisions will appear here.") : "The activity log will populate when the agent is connected."} />
               )}
             </section>
           )}
@@ -232,10 +288,15 @@ export default function Workspace({
                   <EmptyState icon="clock" title={automationError ? "Automation unavailable" : "Loading automation"} description="The agent reports whether it can send follow-ups." />
                 )}
               </section>
+              <WorkerHealth health={health} error={healthError} onRefresh={onRetry} onRetry={onRetryJob} />
             </>
           )}
         </main>
       </div>
     </div>
   );
+}
+
+function matchesSearch(query: string, ...values: string[]) {
+  return !query || values.some((value) => value.toLowerCase().includes(query));
 }

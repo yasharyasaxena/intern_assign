@@ -2,36 +2,18 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Workspace from "./workspace";
-import type { AutomationStatus, Decision, WorkspaceData } from "./types";
+import { api, errorLabel, jsonPost } from "./workspace-api";
+import type { AutomationHealth, AutomationStatus, Decision, FailedJob, WorkspaceData } from "./types";
 
 type AutomationAction = "start" | "pause" | "resume";
-
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api/v1/${path}`, {
-    ...init,
-    cache: "no-store",
-    headers: { accept: "application/json", ...init?.headers },
-  });
-  const body = response.status === 204 ? null : await response.json().catch(() => null);
-  if (!response.ok) {
-    const detail = body?.detail;
-    const validation = Array.isArray(detail)
-      ? detail.map((item) => typeof item?.msg === "string" ? item.msg : "").filter(Boolean).join(" ")
-      : "";
-    throw new Error(typeof detail === "string" ? detail : validation || "The agent request failed.");
-  }
-  return body as T;
-}
-
-function errorLabel(error: unknown) {
-  return error instanceof Error ? error.message : "The agent could not be reached.";
-}
 
 export default function WorkspaceClient() {
   const [data, setData] = useState<WorkspaceData>();
   const [automation, setAutomation] = useState<AutomationStatus>();
   const [dataError, setDataError] = useState("");
   const [automationError, setAutomationError] = useState("");
+  const [health, setHealth] = useState<AutomationHealth>();
+  const [healthError, setHealthError] = useState("");
   const [pending, setPending] = useState<AutomationAction | null>(null);
   const [actionError, setActionError] = useState("");
   const activeRequest = useRef<AbortController | null>(null);
@@ -41,9 +23,10 @@ export default function WorkspaceClient() {
     const request = new AbortController();
     activeRequest.current = request;
     const init = { signal: request.signal };
-    const [workspaceResult, automationResult] = await Promise.allSettled([
+    const [workspaceResult, automationResult, healthResult] = await Promise.allSettled([
       api<WorkspaceData>("workspace", init),
       api<AutomationStatus>("automation/status", init),
+      api<AutomationHealth>("automation/health", init),
     ]);
     if (request.signal.aborted) return;
     activeRequest.current = null;
@@ -59,6 +42,12 @@ export default function WorkspaceClient() {
       setAutomationError("");
     } else {
       setAutomationError(errorLabel(automationResult.reason));
+    }
+    if (healthResult.status === "fulfilled") {
+      setHealth(healthResult.value);
+      setHealthError("");
+    } else {
+      setHealthError(errorLabel(healthResult.reason));
     }
   }, []);
 
@@ -77,11 +66,7 @@ export default function WorkspaceClient() {
   }, [refresh]);
 
   async function resolve(id: string, decision: Decision) {
-    await api(`reviews/${encodeURIComponent(id)}/resolve`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(decision),
-    });
+    await api(`reviews/${encodeURIComponent(id)}/resolve`, jsonPost(decision));
     await refresh();
   }
 
@@ -89,17 +74,18 @@ export default function WorkspaceClient() {
     setPending(action);
     setActionError("");
     try {
-      await api(`automation/${action}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
-      });
+      await api(`automation/${action}`, jsonPost());
       await refresh();
     } catch (error) {
       setActionError(errorLabel(error));
     } finally {
       setPending(null);
     }
+  }
+
+  async function retryJob({ id, direction }: FailedJob) {
+    await api(`automation/jobs/${direction}/${encodeURIComponent(id)}/retry`, jsonPost());
+    await refresh();
   }
 
   return (
@@ -112,6 +98,9 @@ export default function WorkspaceClient() {
       onDecision={dataError ? undefined : resolve}
       automation={automation}
       automationError={automationError}
+      health={health}
+      healthError={healthError}
+      onRetryJob={retryJob}
       automationPending={pending}
       automationActionError={actionError}
       onAutomationAction={changeAutomation}

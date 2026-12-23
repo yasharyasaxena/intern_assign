@@ -1,18 +1,21 @@
 """Read and resolve the collections workspace."""
 
+import csv
+import io
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app import lifecycle, outbound
+from app.classifier import classifier_identity
 from app.db import get_engine
 from app.models import (
     ActivityLog, AutomationSettings, Customer, EmailMessage, Invoice, InvoiceStatus,
-    MessageInvoice, PaymentClaim, PaymentPromise, ReviewTask,
+    MessageInvoice, OutboundJob, PaymentClaim, PaymentPromise, ReviewTask,
 )
 
 def check_operator_origin(request: Request):
@@ -128,6 +131,70 @@ def workspace():
         return {"invoices": records, "activity": activity, "reviews": reviews}
 
 
+def csv_cell(value: str) -> str:
+    # Spreadsheet applications may evaluate text columns that begin with a formula.
+    if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
+@router.get("/invoices/export", response_class=Response)
+def invoice_export(
+    q: Annotated[str, Query(max_length=250)] = "",
+    status: InvoiceStatus | None = None,
+    customer: Annotated[str | None, Query(max_length=250)] = None,
+    sort: Literal["invoice", "amount_desc", "due", "customer"] = "invoice",
+):
+    query = select(Invoice, Customer.name).join(Customer, Invoice.customer_id == Customer.id)
+    if term := q.strip():
+        query = query.where(
+            Invoice.invoice_no.icontains(term, autoescape=True)
+            | Customer.name.icontains(term, autoescape=True)
+        )
+    if status is not None:
+        query = query.where(Invoice.status == status)
+    if customer:
+        query = query.where(Customer.name == customer)
+    order = {
+        "invoice": Invoice.invoice_no,
+        "amount_desc": (Invoice.amount_inr - Invoice.paid_amount_inr).desc(),
+        "due": Invoice.due_date,
+        "customer": func.lower(Customer.name),
+    }
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(("Invoice", "Customer", "Status", "Due date", "Amount INR", "Outstanding INR"))
+    with Session(get_engine()) as session:
+        for invoice, name in session.execute(query.order_by(order[sort], Invoice.invoice_no)):
+            writer.writerow((
+                csv_cell(invoice.invoice_no), csv_cell(name), invoice.status.value, invoice.due_date,
+                f"{invoice.amount_inr:.2f}", f"{lifecycle.outstanding(invoice):.2f}",
+            ))
+    return Response(
+        output.getvalue().encode("utf-8-sig"),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="follow-up-invoices.csv"'},
+    )
+
+
+@router.get("/invoices/{invoice_id}/messages")
+def invoice_messages(invoice_id: int):
+    with Session(get_engine()) as session:
+        if session.get(Invoice, invoice_id) is None:
+            raise HTTPException(status_code=404, detail="Invoice not found")
+        messages = session.execute(
+            select(EmailMessage, OutboundJob.status)
+            .join(MessageInvoice, MessageInvoice.message_id == EmailMessage.id)
+            .outerjoin(OutboundJob, OutboundJob.message_id == EmailMessage.id)
+            .where(MessageInvoice.invoice_id == invoice_id)
+            .order_by(EmailMessage.occurred_at, EmailMessage.id)
+        )
+        return {"messages": [{
+            "id": str(message.id), "direction": message.direction, "subject": message.subject,
+            "body": message.body, "occurredAt": message.occurred_at, "deliveryStatus": job_status,
+        } for message, job_status in messages]}
+
+
 @router.post("/reviews/{task_id}/resolve")
 def resolve(task_id: int, decision: Decision):
     try:
@@ -151,8 +218,10 @@ def automation_status():
         ).group_by(Invoice.status)).all())
         error = None
         config = {}
+        classifier = None
         try:
             config = outbound.validate_configuration(session)
+            classifier = classifier_identity()
         except (ValueError, RuntimeError, OSError) as exception:
             error = str(exception)
         return {
@@ -161,6 +230,7 @@ def automation_status():
             "chasing": counts.get(InvoiceStatus.CHASING, 0),
             "configured": error is None, "configurationError": error,
             "capacityWarning": config.get("capacity_warning"),
+            "classifier": classifier,
         }
 
 
@@ -169,6 +239,7 @@ def start():
     try:
         with Session(get_engine()) as session, session.begin():
             count = outbound.start_campaign(session, datetime.now(UTC))
+            classifier_identity()
     except (ValueError, RuntimeError, OSError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from None
     return {"started": count}

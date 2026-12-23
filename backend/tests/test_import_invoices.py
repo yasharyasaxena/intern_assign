@@ -1,3 +1,5 @@
+import csv
+import io
 import os
 import unittest
 from datetime import UTC, datetime
@@ -257,3 +259,39 @@ class PostgresImportTests(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count(Dispute.id))), 1)
             self.assertEqual(session.scalar(select(func.count(ReplyAnalysis.id))), 1)
             self.assertEqual(session.scalar(select(func.count(InboundEvent.id))), 1)
+
+    def test_invoice_csv_respects_customer_search_and_status(self) -> None:
+        from app.workspace import csv_cell, invoice_export
+
+        import_invoices(FIXTURE, self.engine)
+        response = invoice_export(q="sharma", status=InvoiceStatus.READY, sort="amount_desc")
+        self.assertIn("attachment", response.headers["content-disposition"])
+        result = list(csv.DictReader(io.StringIO(response.body.decode("utf-8-sig"))))
+        self.assertEqual({row["Invoice"] for row in result}, {"INV-101", "INV-102"})
+        self.assertTrue(all(row["Status"] == "READY" for row in result))
+        self.assertGreaterEqual(Decimal(result[0]["Outstanding INR"]), Decimal(result[1]["Outstanding INR"]))
+        empty = invoice_export(q="sharma", customer="Ganga Fertilisers")
+        self.assertEqual(len(empty.body.decode("utf-8-sig").splitlines()), 1)
+        self.assertEqual(csv_cell(" =1+1"), "' =1+1")
+
+    def test_invoice_conversation_is_limited_to_linked_messages(self) -> None:
+        from app.models import MessageInvoice
+        from app.workspace import invoice_messages
+
+        import_invoices(FIXTURE, self.engine)
+        with Session(self.engine) as session, session.begin():
+            invoices = list(session.scalars(select(Invoice).where(
+                Invoice.invoice_no.in_(("INV-101", "INV-102")),
+            ).order_by(Invoice.invoice_no)))
+            targets = [invoice.id for invoice in invoices]
+            for index, invoice in enumerate(invoices):
+                msg = EmailMessage(
+                    customer_id=invoice.customer_id, direction="INBOUND",
+                    sender="controlled@sender.example", recipients=["agent@inbox.example"],
+                    subject=invoice.invoice_no, body=f"Test reply {index + 1}",
+                )
+                session.add(msg)
+                session.flush()
+                session.add(MessageInvoice(message_id=msg.id, invoice_id=invoice.id))
+        result = invoice_messages(targets[0])
+        self.assertEqual([row["subject"] for row in result["messages"]], ["INV-101"])

@@ -1,6 +1,7 @@
 ﻿"use client";
 
 import { useState, type FormEvent } from "react";
+import Conversation from "./conversation";
 import Icon from "./icons";
 import { dateLabel, money, statuses, timeLabel } from "./presentation";
 import type { ActivityEntry, Decision, Invoice, Review, Status } from "./types";
@@ -65,6 +66,7 @@ export function InvoiceDetail({
         {reason && <><h3>Agent assessment</h3><p>{reason}</p></>}
       </div>
       {review && <DecisionControls key={review.id} invoice={invoice} review={review} onDecision={onDecision} />}
+      <Conversation key={invoice.id} invoiceId={invoice.id} />
       <div className="detail-section">
         <h3>Invoice history</h3>
         {history.length ? <Timeline entries={history} /> : <p className="muted">No invoice activity recorded.</p>}

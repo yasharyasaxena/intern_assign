@@ -108,6 +108,16 @@ class AutomationSettings(Base):
     paused: Mapped[bool] = mapped_column(server_default=sa.false())
 
 
+class WorkerHealth(Base):
+    __tablename__ = "worker_health"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    last_heartbeat_at: Mapped[Timestamp]
+    last_cycle_started_at: Mapped[Timestamp | None]
+    last_success_at: Mapped[Timestamp | None]
+    last_error: Mapped[str | None] = mapped_column(sa.Text)
+
+
 class InboundEvent(Base):
     __tablename__ = "inbound_events"
     __table_args__ = (sa.UniqueConstraint("provider", "provider_event_id"),)
