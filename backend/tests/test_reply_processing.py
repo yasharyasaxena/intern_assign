@@ -6,7 +6,9 @@ import os
 import unittest
 from unittest.mock import patch
 
-from app.classifier import ClassificationError, classifier_identity, classify_reply, validate_analysis
+from app.ai.classifier import classifier_identity, classify_reply
+from app.ai.schemas import ClassificationError
+from app.ai.validation import validate_analysis
 
 
 def _result(invoice_no: str, *intents: str) -> dict:
@@ -28,7 +30,7 @@ def _result(invoice_no: str, *intents: str) -> dict:
 
 
 class ClassifierTests(unittest.TestCase):
-    @patch("app.classifier._provider_request")
+    @patch("app.ai.classifier._provider_request")
     def test_clear_tomorrow_promise_uses_local_receipt_date(self, provider) -> None:
         for reply in ("will pay tommorow", "I’ll pay tomorrow."):
             with self.subTest(reply=reply):
@@ -44,7 +46,7 @@ class ClassifierTests(unittest.TestCase):
                 ])
         provider.assert_not_called()
 
-    @patch("app.classifier._provider_request", side_effect=ClassificationError("provider called"))
+    @patch("app.ai.classifier._provider_request", side_effect=ClassificationError("provider called"))
     def test_conditional_or_multi_invoice_reply_still_uses_provider(self, provider) -> None:
         examples = (
             ("Will pay tomorrow if the manager approves.", [{"invoice_no": "INV-103"}]),
@@ -72,7 +74,7 @@ class ClassifierTests(unittest.TestCase):
     def test_ollama_requests_a_schema_without_requiring_cloud_credentials(self) -> None:
         result = _result("INV-121", "payment_claim")
         response = {"done": True, "done_reason": "stop", "message": {"content": json.dumps(result)}}
-        with patch.dict(os.environ, {}, clear=True), patch("app.classifier.build_opener") as opener:
+        with patch.dict(os.environ, {}, clear=True), patch("app.ai.classifier.build_opener") as opener:
             opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
             self.assertEqual(self.classify(), ("ollama:qwen2.5:7b", result))
             request = opener.return_value.open.call_args.args[0]
@@ -89,7 +91,7 @@ class ClassifierTests(unittest.TestCase):
         ]}}]}
         with (
             patch.dict(os.environ, {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "test-key"}, clear=True),
-            patch("app.classifier.build_opener") as opener,
+            patch("app.ai.classifier.build_opener") as opener,
         ):
             opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
             self.assertEqual(self.classify(), ("gemini:gemini-3.1-flash-lite", result))
@@ -103,7 +105,7 @@ class ClassifierTests(unittest.TestCase):
     def test_gemini_without_key_fails_before_calling_provider(self) -> None:
         with (
             patch.dict(os.environ, {"LLM_PROVIDER": "gemini"}, clear=True),
-            patch("app.classifier.build_opener") as opener,
+            patch("app.ai.classifier.build_opener") as opener,
             self.assertRaisesRegex(ClassificationError, "GEMINI_API_KEY"),
         ):
             self.classify()
@@ -135,7 +137,7 @@ class ClassifierTests(unittest.TestCase):
 
 class InboundTests(unittest.TestCase):
     def test_signature_covers_raw_body_and_expires(self) -> None:
-        from app.inbound import verify_signature
+        from app.email.inbound.receiving import verify_signature
 
         key = bytes(range(32))
         secret = "whsec_" + base64.b64encode(key).decode()
@@ -176,7 +178,7 @@ class InboundTests(unittest.TestCase):
         )
 
     def test_strips_quoted_playbook_copy(self) -> None:
-        from app.inbound import clean_body
+        from app.email.inbound.matching import clean_body
 
         self.assertEqual(
             clean_body("Payment done.\n\nOn Tue 12 Dec wrote:\n> Please pay.", None),

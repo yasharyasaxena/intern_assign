@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from app.evaluate_replies import FIXTURE_DIR, REFERENCE_TIME, completed_cases, main
+from app.cli.evaluate_replies import FIXTURE_DIR, REFERENCE_TIME, completed_cases, main
 
 
 class ResumeTests(unittest.TestCase):
@@ -40,10 +40,10 @@ class ResumeTests(unittest.TestCase):
             output = io.StringIO()
             with (
                 patch.object(sys, "argv", argv),
-                patch("app.evaluate_replies.classifier_identity", return_value=model),
-                patch("app.evaluate_replies.classify_reply", return_value=(model, result)) as classify,
-                patch("app.evaluate_replies.time.monotonic", side_effect=[100, 100, 101, 115]),
-                patch("app.evaluate_replies.time.sleep") as sleep,
+                patch("app.cli.evaluate_replies.classifier_identity", return_value=model),
+                patch("app.cli.evaluate_replies.classify_reply", return_value=(model, result)) as classify,
+                patch("app.cli.evaluate_replies.time.monotonic", side_effect=[100, 100, 101, 115]),
+                patch("app.cli.evaluate_replies.time.sleep") as sleep,
                 redirect_stdout(output),
             ):
                 main()

@@ -33,7 +33,7 @@ Import-Csv '.\followup-agent-assignment\followup-agent-assignment\invoices.csv' 
     Export-Csv '.\invoices.local.csv' -NoTypeInformation -Encoding UTF8
 docker compose --env-file .env.smoke -p $project up --build --detach --wait
 docker compose --env-file .env.smoke -p $project cp .\invoices.local.csv backend:/tmp/invoices.csv
-docker compose --env-file .env.smoke -p $project exec backend python -m app.import_invoices /tmp/invoices.csv
+docker compose --env-file .env.smoke -p $project exec backend python -m app.cli.import_invoices /tmp/invoices.csv
 ```
 
 Open [the workspace](http://localhost:3000). Check that **All invoices** shows four Ready invoices and **Automation** shows an online worker. The import should report **4 invoices across 3 customers, totaling ₹382,520**. To load the full assignment in a separate project, import `/data/invoices.csv`. It contains 43 invoices across 20 customers.
@@ -88,20 +88,20 @@ Use the evaluator to test the model on the supplied text. The command loads all 
 View the expected cases without calling a model:
 
 ```powershell
-docker compose --env-file .env.smoke -p $project exec -T backend python -m app.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv
+docker compose --env-file .env.smoke -p $project exec -T backend python -m app.cli.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv
 ```
 
 Run a small batch against the configured Ollama or Gemini model:
 
 ```powershell
-docker compose --env-file .env.smoke -p $project exec -T backend python -m app.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv --live --case 1 --case 3 --case 5
+docker compose --env-file .env.smoke -p $project exec -T backend python -m app.cli.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv --live --case 1 --case 3 --case 5
 ```
 
 To score all 41, omit the `--case` filters. Save the JSON report locally if you want to compare providers:
 
 ```powershell
 New-Item -ItemType Directory -Force .\evaluation-results | Out-Null
-docker compose --env-file .env.smoke -p $project exec -T backend python -m app.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv --live |
+docker compose --env-file .env.smoke -p $project exec -T backend python -m app.cli.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv --live |
     Set-Content -Encoding UTF8 .\evaluation-results\sample-replies.json
 ```
 
@@ -111,7 +111,7 @@ If Gemini returns HTTP 429, check the project's [rate limits](https://ai.google.
 
 ```powershell
 docker compose --env-file .env.smoke -p $project cp .\evaluation-results\sample-replies.json backend:/tmp/previous-evaluation.json
-docker compose --env-file .env.smoke -p $project exec -T backend python -m app.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv --live --resume /tmp/previous-evaluation.json --interval 15 |
+docker compose --env-file .env.smoke -p $project exec -T backend python -m app.cli.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv --live --resume /tmp/previous-evaluation.json --interval 15 |
     Set-Content -Encoding UTF8 .\evaluation-results\sample-replies-resumed.json
 ```
 

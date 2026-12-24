@@ -62,7 +62,7 @@ services:
 
   worker:
     <<: *backend
-    command: ["python", "-m", "app.worker"]
+    command: ["python", "-m", "app.workers.scheduler"]
     depends_on:
       migrate:
         condition: service_completed_successfully

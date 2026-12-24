@@ -3,7 +3,7 @@ import unittest
 from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
-from app.inbound import MAX_ATTEMPTS
+from app.email.inbound.processing import MAX_ATTEMPTS
 from app.models import (
     ActivityLog,
     Base,
@@ -15,13 +15,9 @@ from app.models import (
     OutboundJob,
     WorkerHealth,
 )
-from app.operations import (
-    _health_snapshot,
-    _worker_status,
-    record_worker_health,
-    retry_inbound,
-)
-from app.outbound import retry_job
+from app.services.operations import _health_snapshot, retry_inbound
+from app.workers.heartbeat import _worker_status, record_worker_health
+from app.email.outbound.jobs import retry_job
 from sqlalchemy import create_engine, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session

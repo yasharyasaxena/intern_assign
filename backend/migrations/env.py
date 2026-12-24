@@ -1,5 +1,5 @@
 from alembic import context
-from app.db import database_url, get_engine
+from app.core.database import database_url, get_engine
 from app.models import Base
 
 

@@ -12,7 +12,7 @@ from sqlalchemy import Engine, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from app.db import get_engine
+from app.core.database import get_engine
 from app.models import ActivityLog, Customer, Invoice
 
 CSV_COLUMNS = {

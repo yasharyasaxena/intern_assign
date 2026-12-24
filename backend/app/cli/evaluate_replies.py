@@ -10,10 +10,12 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-from app.classifier import ClassificationError, classifier_identity, classify_reply, validate_analysis
+from app.ai.classifier import classifier_identity, classify_reply
+from app.ai.schemas import ClassificationError
+from app.ai.validation import validate_analysis
 
 REFERENCE_TIME = "2026-12-22T12:00:00+05:30"
-FIXTURE_DIR = Path(__file__).resolve().parents[2] / (
+FIXTURE_DIR = Path(__file__).resolve().parents[3] / (
     "followup-agent-assignment/followup-agent-assignment"
 )
 HEADINGS = re.compile(r"^\s*(\d+)\.\s+\*\*(.*)\*\*\s*$", re.MULTILINE)

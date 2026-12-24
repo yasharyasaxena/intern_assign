@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
-from app.import_invoices import _read_csv, import_invoices
+from app.cli.import_invoices import _read_csv, import_invoices
 from app.models import (
     ActivityLog,
     Customer,
@@ -88,7 +88,7 @@ class PostgresImportTests(unittest.TestCase):
         previous_url = os.environ.get("DATABASE_URL")
 
         def restore_url() -> None:
-            from app.db import get_engine
+            from app.core.database import get_engine
 
             get_engine().dispose()
             get_engine.cache_clear()
@@ -166,7 +166,10 @@ class PostgresImportTests(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count(ActivityLog.id))), 43)
 
     def test_mixed_reply_preserves_remaining_promise_after_payment(self) -> None:
-        from app.lifecycle import Conflict, apply_reply, expire_promises, resolve
+        from app.services.lifecycle import Conflict
+        from app.services.replies import apply_reply
+        from app.services.promises import expire_promises
+        from app.services.reviews import resolve
         from app.models import PaymentAllocation, PaymentPromise, ReviewTask
 
         import_invoices(FIXTURE, self.engine)
@@ -216,7 +219,8 @@ class PostgresImportTests(unittest.TestCase):
             self.assertEqual(task.kind, "PROMISE_OVERDUE")
 
     def test_inbound_event_replay_does_not_duplicate_dispute(self) -> None:
-        from app.inbound import _persist_webhook, tick
+        from app.email.inbound.receiving import _persist_webhook
+        from app.email.inbound.processing import tick
         from app.models import Dispute, InboundEvent, ReplyAnalysis
 
         import_invoices(FIXTURE, self.engine)
@@ -245,8 +249,8 @@ class PostgresImportTests(unittest.TestCase):
                 "TEST_INBOX_MAP": '{"Kaveri Steel Works":"reviewer@controlled.site"}',
                 "INBOUND_DOMAIN": "incoming.controlled.site",
             }),
-            patch("app.inbound._retrieve", return_value=email) as retrieve,
-            patch("app.inbound.classify_reply", return_value=("test-provider", result)) as classify,
+            patch("app.email.inbound.processing._retrieve", return_value=email) as retrieve,
+            patch("app.email.inbound.processing.classify_reply", return_value=("test-provider", result)) as classify,
         ):
             _persist_webhook("verification-event-id", email)
             _persist_webhook("verification-event-id", email)
@@ -261,7 +265,7 @@ class PostgresImportTests(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count(InboundEvent.id))), 1)
 
     def test_invoice_csv_respects_customer_search_and_status(self) -> None:
-        from app.workspace import csv_cell, invoice_export
+        from app.api.invoices import csv_cell, invoice_export
 
         import_invoices(FIXTURE, self.engine)
         response = invoice_export(q="sharma", status=InvoiceStatus.READY, sort="amount_desc")
@@ -276,7 +280,7 @@ class PostgresImportTests(unittest.TestCase):
 
     def test_invoice_conversation_is_limited_to_linked_messages(self) -> None:
         from app.models import MessageInvoice
-        from app.workspace import invoice_messages
+        from app.api.invoices import invoice_messages
 
         import_invoices(FIXTURE, self.engine)
         with Session(self.engine) as session, session.begin():

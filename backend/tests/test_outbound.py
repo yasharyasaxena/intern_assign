@@ -14,11 +14,11 @@ from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.models import Base, Customer, InboundEvent, Invoice, InvoiceStatus, ReviewTask
-from app.outbound import (
-    DeliveryConfig, DeliveryError, Dispatch, _claim, _eligible, _finish, _send,
-    get_inbox_map, set_paused, start_campaign,
-)
-from app.playbook import Playbook
+from app.core.config import DeliveryConfig, get_inbox_map
+from app.email.outbound.campaign import set_paused, start_campaign
+from app.email.outbound.delivery import DeliveryError, Dispatch, _send
+from app.email.outbound.jobs import _claim, _eligible, _finish
+from app.email.outbound.playbook import Playbook
 
 
 def playbook() -> Playbook:
@@ -64,7 +64,7 @@ class DeliveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "controlled"):
                 get_inbox_map()
 
-    @patch("app.outbound.build_opener")
+    @patch("app.email.outbound.delivery.build_opener")
     def test_resend_request_contains_stable_idempotency_and_reply_to(self, opener) -> None:
         opener.return_value.open.return_value = io.BytesIO(b'{"id":"resend-email-id"}')
         self.assertEqual(_send(self.config, self.dispatch), "resend-email-id")
@@ -74,7 +74,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(request.get_header("User-agent"), "followup-agent/1.0")
         self.assertEqual(json.loads(request.data), self.dispatch.payload)
 
-    @patch("app.outbound.build_opener")
+    @patch("app.email.outbound.delivery.build_opener")
     def test_resend_rate_limit_schedules_a_retry(self, opener) -> None:
         opener.return_value.open.side_effect = HTTPError(
             "https://api.resend.com/emails", 429, "rate limit", {"Retry-After": "7"}, None,
@@ -84,7 +84,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(caught.exception.retryable)
         self.assertEqual(caught.exception.retry_after, 7)
 
-    @patch("app.outbound.build_opener")
+    @patch("app.email.outbound.delivery.build_opener")
     def test_resend_rejection_exposes_reason_without_secrets(self, opener) -> None:
         body = json.dumps({
             "name": "validation_error",
@@ -102,7 +102,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertNotIn("fake-api-key", error)
         self.assertFalse(caught.exception.retryable)
 
-    @patch("app.outbound.build_opener")
+    @patch("app.email.outbound.delivery.build_opener")
     def test_html_rejection_does_not_expose_raw_body(self, opener) -> None:
         opener.return_value.open.side_effect = HTTPError(
             "https://api.resend.com/emails", 403, "forbidden",
@@ -112,7 +112,7 @@ class DeliveryTests(unittest.TestCase):
             _send(self.config, self.dispatch)
         self.assertNotIn("blocked gateway", str(caught.exception))
 
-    @patch("app.outbound.build_opener")
+    @patch("app.email.outbound.delivery.build_opener")
     def test_gateway_rejection_includes_client_error_code(self, opener) -> None:
         opener.return_value.open.side_effect = HTTPError(
             "https://api.resend.com/emails", 403, "forbidden",
@@ -159,7 +159,7 @@ class SchedulingTests(unittest.TestCase):
             session.add(invoice)
             session.flush()
             invoice_id = invoice.id
-            with patch("app.outbound._config", return_value=config):
+            with patch("app.email.outbound.campaign.delivery_config", return_value=config):
                 self.assertEqual(start_campaign(session, now), 1)
                 self.assertEqual(start_campaign(session, now), 0)
 

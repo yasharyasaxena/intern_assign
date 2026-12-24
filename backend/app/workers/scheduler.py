@@ -1,33 +1,19 @@
 import logging
-import math
-import os
 import signal
 from datetime import UTC, datetime
 from threading import Event, Thread
 
 from sqlalchemy import text
-from sqlalchemy.engine import Engine
-from sqlalchemy.exc import SQLAlchemyError
 
-from app.db import get_engine
-from app.inbound import tick as process_replies
-from app.lifecycle import expire_promises
-from app.operations import HEARTBEAT_SECONDS, record_worker_health
-from app.outbound import tick as process_outbound
+from app.core.config import scheduler_interval
+from app.core.database import get_engine
+from app.email.inbound.processing import tick as process_replies
+from app.email.outbound.jobs import tick as process_outbound
+from app.services.promises import expire_promises
+from app.workers.heartbeat import _keep_heartbeat, _report
+
 
 logger = logging.getLogger(__name__)
-
-
-def _report(engine: Engine, **fields) -> None:
-    try:
-        record_worker_health(engine, datetime.now(UTC), **fields)
-    except SQLAlchemyError:
-        logger.exception("Worker could not update its health record")
-
-
-def _keep_heartbeat(engine: Engine, stop: Event) -> None:
-    while not stop.wait(HEARTBEAT_SECONDS):
-        _report(engine)
 
 
 def main() -> None:
@@ -43,9 +29,7 @@ def main() -> None:
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
-        interval = float(os.getenv("SCHEDULER_INTERVAL_SECONDS", "5"))
-        if not math.isfinite(interval) or interval <= 0:
-            raise ValueError("SCHEDULER_INTERVAL_SECONDS must be positive")
+        interval = scheduler_interval()
         _report(engine)
         heartbeat = Thread(target=_keep_heartbeat, args=(engine, stop), daemon=True)
         heartbeat.start()
