@@ -3,6 +3,7 @@
 Follow-Up Agent imports overdue invoices, schedules email reminders, interprets replies, and brings payment claims, disputes, and stalled invoices into a local review workspace. Email delivery is disabled by default. The dashboard reads PostgreSQL through the application API.
 
 See the [assignment brief](followup-agent-assignment/followup-agent-assignment/README.md) for the end-to-end workflow and submission requirements.
+The [final run guide](RUN_GUIDE.md) covers demo cleanup, fresh setup, a multi-inbox walkthrough, and sample-reply evaluation.
 
 ## Run locally
 

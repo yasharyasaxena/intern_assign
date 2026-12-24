@@ -1,0 +1,128 @@
+# Follow-Up Agent Run Guide
+
+Run the commands from the repository root in PowerShell. Use Docker Desktop for the app and PostgreSQL. For a live email test, also have Node.js, `cloudflared` or an existing HTTPS tunnel, and inboxes you control.
+
+## 1. Stop the old demo containers
+
+```powershell
+$oldProjects = 'followup-smoke', 'followup-smoke-verified', 'followup-smoke-fresh'
+foreach ($project in $oldProjects) {
+    docker compose --env-file .env.smoke -p $project down
+}
+docker compose ls --all
+```
+
+These commands remove the named demo projects' containers and networks. Their PostgreSQL volumes and import history are preserved. If the separately started `intern_assign` project is also an abandoned demo, stop it with `docker compose -p intern_assign down`. Leave any Compose projects you still use running.
+
+## 2. Start with four invoices
+
+Use a fresh project name for a clean database. If `followup-final` already has data you want to keep, choose a new name. Create `.env.smoke` from `.env.example` if it is missing. Keep your existing Ollama or Gemini settings.
+
+```dotenv
+FRONTEND_PORT=3000
+BACKEND_PORT=8000
+EMAIL_MODE=disabled
+PLAYBOOK_DAY_SECONDS=60
+FINAL_GRACE_DAYS=1
+```
+
+```powershell
+$project = 'followup-final'
+Import-Csv '.\followup-agent-assignment\followup-agent-assignment\invoices.csv' |
+    Select-Object -First 4 |
+    Export-Csv '.\invoices.local.csv' -NoTypeInformation -Encoding UTF8
+docker compose --env-file .env.smoke -p $project up --build --detach --wait
+docker compose --env-file .env.smoke -p $project cp .\invoices.local.csv backend:/tmp/invoices.csv
+docker compose --env-file .env.smoke -p $project exec backend python -m app.import_invoices /tmp/invoices.csv
+```
+
+Open [the workspace](http://localhost:3000). Check that **All invoices** shows four Ready invoices and **Automation** shows an online worker. The import should report **4 invoices across 3 customers, totaling ₹382,520**. To load the full assignment in a separate project, import `/data/invoices.csv`. It contains 43 invoices across 20 customers.
+
+## 3. Configure live email and multiple inboxes
+
+Keep credentials in the ignored `.env.smoke` file. Use a verified Resend sending domain for multiple recipients. Resend's test sender, `onboarding@resend.dev`, delivers to the email address on your Resend account. The receiving domain can be your Resend-provided `<id>.resend.app` subdomain. [Test sender rules](https://resend.com/docs/guides/neon-integration) · [Resend Receiving](https://resend.com/docs/dashboard/receiving/introduction)
+
+Set `EMAIL_FROM`, `RESEND_API_KEY`, `INBOUND_DOMAIN`, and `RESEND_WEBHOOK_SECRET`. If the sending API key has sending-only access, supply a full-access key in `RESEND_RECEIVING_API_KEY` for retrieving replies. [Resend API key permissions](https://resend.com/docs/dashboard/api-keys/permissions)
+
+Give each customer an inbox you control. Replace the placeholders in this single-line setting with real inbox addresses:
+
+```dotenv
+TEST_INBOX_MAP='{"Sharma Traders":"inbox-one@example.com","Kaveri Steel Works":"inbox-two@example.com","Patel Packaging":"inbox-three@example.com"}'
+```
+
+The app rejects placeholder domains. The two Sharma Traders invoices share the mapped inbox and receive different invoice-specific reply addresses. Reply from the mapped inbox to the individual reminder. For a one-inbox demo, use the same controlled address for all three mappings.
+
+For a temporary public URL, run the proxy and tunnel in separate PowerShell windows. If these are already running for this app and point to port `8000`, reuse them.
+
+```powershell
+node .\scripts\resend-webhook-proxy.cjs 8000
+```
+
+```powershell
+cloudflared tunnel --url http://127.0.0.1:8123
+```
+
+The proxy exposes only `POST /api/v1/webhooks/resend` and preserves the raw request body and signature headers. In Resend, subscribe to `email.received` at `https://<public-tunnel-host>/api/v1/webhooks/resend`. Update the webhook endpoint whenever the Quick Tunnel URL changes. Copy that webhook's signing secret into `RESEND_WEBHOOK_SECRET`. [Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+
+Set `EMAIL_MODE=resend` in `.env.smoke` and rerun `docker compose --env-file .env.smoke -p $project up --detach --wait`. Open **Automation → Start chasing** and confirm the four initial reminders.
+
+## 4. Demonstrate the real email workflow
+
+Use the text from [sample_replies.md](followup-agent-assignment/followup-agent-assignment/sample_replies.md) in the matching invoice thread.
+
+| Invoice | Demo action | Expected workspace result |
+| --- | --- | --- |
+| `INV-101` | Reply with sample 1. If its date has passed, replace it with an explicit future date. | **Promised** and the promise date appears in **Next action**. Reminders pause. |
+| `INV-102` | Leave the reminder unanswered. | Follow-ups at roughly 3 and 7 minutes, then **No reply** after the final grace period. |
+| `INV-103` | Reply with sample 3. | **Disputed** in **Needs attention**. Click **Resolve and resume** to continue chasing. |
+| `INV-104` | Reply with sample 5. | **Payment review**. The balance changes only after the reviewer confirms payment. |
+
+Show **Activity** and the invoice's **Conversation** after each action. Promise dates follow Asia/Kolkata calendar time. The accelerated playbook only changes reminder and grace-period timing.
+
+For another run, use a new project name and reply to its newest reminder emails. Each run has its own invoice reply addresses. If a reply appears in Resend but you cannot find it in the workspace, check the webhook delivery status. An HTTP 202 means intake succeeded. Then check **Activity** for matching errors or **Automation** for pending replies and classifier failures.
+
+## 5. Simulate the numbered replies without email
+
+Use the evaluator to test the model on the supplied text. The command loads all fixture invoices directly and does not depend on the four imported into the workspace. It uses a fixed receipt date of **22 Dec 2026** so relative promises can be scored consistently.
+
+View the expected cases without calling a model:
+
+```powershell
+docker compose --env-file .env.smoke -p $project exec -T backend python -m app.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv
+```
+
+Run a small batch against the configured Ollama or Gemini model:
+
+```powershell
+docker compose --env-file .env.smoke -p $project exec -T backend python -m app.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv --live --case 1 --case 3 --case 5
+```
+
+To score all 41, omit the `--case` filters. Save the JSON report locally if you want to compare providers:
+
+```powershell
+New-Item -ItemType Directory -Force .\evaluation-results | Out-Null
+docker compose --env-file .env.smoke -p $project exec -T backend python -m app.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv --live |
+    Set-Content -Encoding UTF8 .\evaluation-results\sample-replies.json
+```
+
+The report compares intent and invoice targets, plus selected claim amounts and promise dates. The evaluator supplies the matched invoice context and leaves the database and email untouched. It tests classification. The real-email walkthrough tests inbox matching, webhook delivery, and invoice state changes. The workspace has no text boxes for injecting simulated replies.
+
+If Gemini returns HTTP 429, check the project's [rate limits](https://ai.google.dev/gemini-api/docs/rate-limits). Use `--interval 15` to space requests by at least 15 seconds. A daily quota still needs to reset before you resume. Save the earlier JSON report as `evaluation-results/sample-replies.json`, then resume with the same configured model:
+
+```powershell
+docker compose --env-file .env.smoke -p $project cp .\evaluation-results\sample-replies.json backend:/tmp/previous-evaluation.json
+docker compose --env-file .env.smoke -p $project exec -T backend python -m app.evaluate_replies --samples /data/sample_replies.md --invoices /data/invoices.csv --live --resume /tmp/previous-evaluation.json --interval 15 |
+    Set-Content -Encoding UTF8 .\evaluation-results\sample-replies-resumed.json
+```
+
+The resumed report carries over completed cases, including incorrect predictions, and calls the model only for missing cases or request errors. If the original report is unavailable, use repeated `--case` flags for the cases you want to rerun.
+
+## 6. Stop the demo
+
+Stop the proxy and tunnel with `Ctrl+C` in their windows, then run:
+
+```powershell
+docker compose --env-file .env.smoke -p $project down
+```
+
+The data remains available in the project's volume.

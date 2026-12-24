@@ -1,0 +1,65 @@
+import io
+import json
+import sys
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from app.evaluate_replies import FIXTURE_DIR, REFERENCE_TIME, completed_cases, main
+
+
+class ResumeTests(unittest.TestCase):
+    def test_resume_reuses_completed_cases_and_paces_remaining_requests(self):
+        model = "gemini:fixture"
+        saved = {"id": 1, "intents_match": True, "targets_match": True}
+        report = {
+            "model": model,
+            "receipt_time": REFERENCE_TIME,
+            "cases": [saved, {"id": 3, "error": "HTTP 429"}],
+        }
+        result = {
+            "invoices": [{
+                "invoice_no": "INV-103", "intent": "dispute", "promises": [],
+                "dispute_reason": "Goods damaged",
+            }],
+            "claimed_amount": None,
+            "payment_reference": None,
+        }
+        with TemporaryDirectory() as directory:
+            saved_report = Path(directory) / "run.json"
+            saved_report.write_text(json.dumps(report), encoding="utf-8")
+            fixtures = FIXTURE_DIR if FIXTURE_DIR.is_dir() else Path("/data")
+            argv = [
+                "evaluate_replies", "--live", "--resume", str(saved_report),
+                "--case", "1", "--case", "3", "--case", "4", "--interval", "15",
+                "--samples", str(fixtures / "sample_replies.md"),
+                "--invoices", str(fixtures / "invoices.csv"),
+            ]
+            output = io.StringIO()
+            with (
+                patch.object(sys, "argv", argv),
+                patch("app.evaluate_replies.classifier_identity", return_value=model),
+                patch("app.evaluate_replies.classify_reply", return_value=(model, result)) as classify,
+                patch("app.evaluate_replies.time.monotonic", side_effect=[100, 100, 101, 115]),
+                patch("app.evaluate_replies.time.sleep") as sleep,
+                redirect_stdout(output),
+            ):
+                main()
+            self.assertEqual(classify.call_count, 2)
+            self.assertEqual(classify.call_args.kwargs["invoices"][0]["invoice_no"], "INV-103")
+            sleep.assert_called_once_with(14)
+            merged = json.loads(output.getvalue())
+            self.assertEqual(merged["cases"][0], saved)
+            self.assertEqual(merged["summary"]["intents_match"], {"passed": 2, "graded": 3})
+            self.assertEqual(merged["errors"], 0)
+
+    def test_resume_refuses_results_from_another_model(self):
+        with TemporaryDirectory() as directory:
+            report = Path(directory) / "run.json"
+            report.write_text(json.dumps({
+                "model": "ollama:fixture", "receipt_time": REFERENCE_TIME, "cases": [],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "same model"):
+                completed_cases(report, "gemini:fixture")

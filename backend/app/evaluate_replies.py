@@ -3,7 +3,9 @@
 import argparse
 import csv
 import json
+import math
 import re
+import time
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -167,12 +169,41 @@ def grade(case: Case, prediction: dict) -> dict:
     return result
 
 
+def completed_cases(path: Path, model: str) -> dict[int, dict]:
+    report = json.loads(path.read_text(encoding="utf-8-sig"))
+    if (
+        not isinstance(report, dict)
+        or report.get("model") != model
+        or report.get("receipt_time") != REFERENCE_TIME
+    ):
+        raise ValueError("Resume report must use the same model and reference time")
+    cases = report.get("cases")
+    if not isinstance(cases, list):
+        raise ValueError("Resume report must contain a cases array")
+    completed = {}
+    seen = set()
+    for case in cases:
+        number = case.get("id") if isinstance(case, dict) else None
+        if type(number) is not int or number not in range(1, len(INTENT_LABELS) + 1) or number in seen:
+            raise ValueError("Resume report contains an invalid or duplicate case ID")
+        seen.add(number)
+        if "error" not in case:
+            if not all(isinstance(case.get(field), bool) for field in ("intents_match", "targets_match")):
+                raise ValueError(f"Resume report case {number} is missing evaluation results")
+            completed[number] = case
+    return completed
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--samples", type=Path, default=FIXTURE_DIR / "sample_replies.md"
     )
     parser.add_argument("--invoices", type=Path, default=FIXTURE_DIR / "invoices.csv")
+    parser.add_argument(
+        "--case", type=int, action="append", choices=range(1, len(INTENT_LABELS) + 1),
+        metavar="ID", help="Limit evaluation to this sample ID. Repeat for more cases.",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--predictions",
@@ -184,14 +215,29 @@ def main() -> None:
         action="store_true",
         help="Evaluate all 41 fixture replies using the configured Ollama or Gemini model",
     )
+    parser.add_argument("--resume", type=Path, help="Reuse successful cases from an earlier live JSON report")
+    parser.add_argument("--interval", type=float, default=0, help="Minimum seconds between live requests")
     args = parser.parse_args()
+    if (args.resume or args.interval) and not args.live:
+        parser.error("--resume and --interval require --live")
+    if not math.isfinite(args.interval) or args.interval < 0:
+        parser.error("--interval must be a finite nonnegative number")
     model = None
+    completed = {}
     if args.live:
         try:
             model = classifier_identity()
         except ClassificationError as exc:
             parser.error(str(exc))
+        if args.resume:
+            try:
+                completed = completed_cases(args.resume, model)
+            except (ValueError, OSError) as exc:
+                parser.error(str(exc))
     cases = load_cases(args.samples, args.invoices)
+    if args.case:
+        selected = set(args.case)
+        cases = [case for case in cases if case.number in selected]
     if not args.predictions and not args.live:
         print(
             json.dumps(
@@ -218,9 +264,17 @@ def main() -> None:
     if not isinstance(predictions, dict):
         parser.error("--predictions must contain a JSON object keyed by sample ID")
     results = []
+    next_request = 0.0
     for case in cases:
+        if case.number in completed:
+            results.append(completed[case.number])
+            continue
         try:
             if args.live:
+                delay = next_request - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                next_request = time.monotonic() + args.interval
                 _, prediction = classify_reply(
                     body=case.body,
                     subject="",
