@@ -28,6 +28,39 @@ def _result(invoice_no: str, *intents: str) -> dict:
 
 
 class ClassifierTests(unittest.TestCase):
+    @patch("app.classifier._provider_request")
+    def test_clear_tomorrow_promise_uses_local_receipt_date(self, provider) -> None:
+        for reply in ("will pay tommorow", "I’ll pay tomorrow."):
+            with self.subTest(reply=reply):
+                model, result = classify_reply(
+                    body=reply, subject="INV-103",
+                    received_local="2026-12-24T00:10:00+05:30",
+                    invoices=[{"invoice_no": "INV-103", "outstanding": "78110.00"}],
+                )
+                self.assertEqual(model, "rule:explicit-tomorrow-promise")
+                self.assertEqual(result["invoices"][0]["intent"], "promise_to_pay")
+                self.assertEqual(result["invoices"][0]["promises"], [
+                    {"amount": None, "date": "2026-12-25"},
+                ])
+        provider.assert_not_called()
+
+    @patch("app.classifier._provider_request", side_effect=ClassificationError("provider called"))
+    def test_conditional_or_multi_invoice_reply_still_uses_provider(self, provider) -> None:
+        examples = (
+            ("Will pay tomorrow if the manager approves.", [{"invoice_no": "INV-103"}]),
+            ("Will pay tomorrow?", [{"invoice_no": "INV-103"}]),
+            ("Will pay tomorrow.", [{"invoice_no": "INV-103"}, {"invoice_no": "INV-104"}]),
+        )
+        for reply, invoices in examples:
+            with self.subTest(reply=reply, invoices=invoices), self.assertRaisesRegex(
+                ClassificationError, "provider called",
+            ):
+                classify_reply(
+                    body=reply, subject="", received_local="2026-12-24T12:00:00+05:30",
+                    invoices=invoices,
+                )
+        self.assertEqual(provider.call_count, len(examples))
+
     @staticmethod
     def classify():
         return classify_reply(
@@ -46,6 +79,7 @@ class ClassifierTests(unittest.TestCase):
             payload = json.loads(request.data)
             self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/chat")
             self.assertFalse(payload["stream"])
+            self.assertFalse(payload["think"])
             self.assertEqual(payload["format"]["type"], "object")
 
     def test_gemini_uses_native_api_and_ignores_thought_parts(self) -> None:

@@ -71,6 +71,7 @@ class DeliveryTests(unittest.TestCase):
         request = opener.return_value.open.call_args.args[0]
         self.assertEqual(request.full_url, "https://api.resend.com/emails")
         self.assertEqual(request.get_header("Idempotency-key"), self.dispatch.idempotency_key)
+        self.assertEqual(request.get_header("User-agent"), "followup-agent/1.0")
         self.assertEqual(json.loads(request.data), self.dispatch.payload)
 
     @patch("app.outbound.build_opener")
@@ -82,6 +83,43 @@ class DeliveryTests(unittest.TestCase):
             _send(self.config, self.dispatch)
         self.assertTrue(caught.exception.retryable)
         self.assertEqual(caught.exception.retry_after, 7)
+
+    @patch("app.outbound.build_opener")
+    def test_resend_rejection_exposes_reason_without_secrets(self, opener) -> None:
+        body = json.dumps({
+            "name": "validation_error",
+            "message": "This sender cannot email test@controlled.site with fake-api-key.",
+        }).encode()
+        opener.return_value.open.side_effect = HTTPError(
+            "https://api.resend.com/emails", 403, "forbidden",
+            {"Content-Type": "application/json"}, io.BytesIO(body),
+        )
+        with self.assertRaises(DeliveryError) as caught:
+            _send(self.config, self.dispatch)
+        error = str(caught.exception)
+        self.assertIn("validation_error", error)
+        self.assertIn("This sender cannot email [email]", error)
+        self.assertNotIn("fake-api-key", error)
+        self.assertFalse(caught.exception.retryable)
+
+    @patch("app.outbound.build_opener")
+    def test_html_rejection_does_not_expose_raw_body(self, opener) -> None:
+        opener.return_value.open.side_effect = HTTPError(
+            "https://api.resend.com/emails", 403, "forbidden",
+            {"Content-Type": "text/html"}, io.BytesIO(b"<html>blocked gateway</html>"),
+        )
+        with self.assertRaisesRegex(DeliveryError, "HTML error page") as caught:
+            _send(self.config, self.dispatch)
+        self.assertNotIn("blocked gateway", str(caught.exception))
+
+    @patch("app.outbound.build_opener")
+    def test_gateway_rejection_includes_client_error_code(self, opener) -> None:
+        opener.return_value.open.side_effect = HTTPError(
+            "https://api.resend.com/emails", 403, "forbidden",
+            {"Content-Type": "text/plain"}, io.BytesIO(b"error code: 1010"),
+        )
+        with self.assertRaisesRegex(DeliveryError, "client rejection code 1010"):
+            _send(self.config, self.dispatch)
 
 
 @unittest.skipUnless(os.environ.get("TEST_DATABASE_URL"), "Set TEST_DATABASE_URL for PostgreSQL tests")

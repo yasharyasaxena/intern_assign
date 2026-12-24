@@ -3,7 +3,7 @@
 import { useState } from "react";
 import Icon, { type IconName } from "./icons";
 import { InvoiceDetail, StatusBadge, Timeline } from "./invoice-detail";
-import { calendarDate, money, statuses, timeLabel } from "./presentation";
+import { calendarDate, dateLabel, money, statuses, timeLabel } from "./presentation";
 import type { ActivityEntry, AutomationHealth, AutomationStatus, Decision, FailedJob, Invoice, Review, Status } from "./types";
 import WorkerHealth from "./worker-health";
 
@@ -219,7 +219,11 @@ export default function Workspace({
                         <td className="money">{money(invoice.outstanding ?? invoice.amount)}</td>
                         <td><StatusBadge status={invoice.status} /></td>
                         <td>{timeLabel(invoice.lastCommunication)}</td>
-                        <td>{timeLabel(invoice.nextAction)}</td>
+                        <td>
+                          {invoice.status === "PROMISED" && invoice.promisedDate ? (
+                            <>Promise due <time dateTime={invoice.promisedDate}>{dateLabel(invoice.promisedDate)}</time></>
+                          ) : timeLabel(invoice.nextAction)}
+                        </td>
                         <td>{invoice.progress === undefined ? "—" : `${invoice.progress} / 3`}</td>
                       </tr>
                     ))}</tbody>

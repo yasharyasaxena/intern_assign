@@ -3,7 +3,7 @@
 import json
 import os
 import re
-from datetime import date
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -13,6 +13,9 @@ OLLAMA_MODEL_DEFAULT = "qwen2.5:7b"
 GEMINI_MODEL_DEFAULT = "gemini-3.1-flash-lite"
 INTENTS = {"promise_to_pay", "dispute", "payment_claim", "other"}
 AMOUNT = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,2})?")
+TOMORROW_PROMISE = re.compile(
+    r"(?:(?:i|we) will |(?:i|we)'ll |will )pay (?:tomorrow|tommorow|tomorow|tommorrow)[.!]?"
+)
 
 
 class ClassificationError(RuntimeError):
@@ -113,7 +116,8 @@ one promise item per instalment. Express money as a decimal string. Use null
 for an unstated amount when unequivocally promising the full balance, and use
 "remaining" if the customer promises whatever remains after a stated amount.
 Use a local ISO date (YYYY-MM-DD) only when it can be resolved from the date of
-receipt and the wording. Do not invent a day for an imprecise commitment and
+receipt and the wording. Recognize ordinary misspellings such as "tommorow"
+when the meaning is clear. Do not invent a day for an imprecise commitment and
 do not invent a financial figure. Leave absent fields null."""
 
 
@@ -203,6 +207,23 @@ def classify_reply(
     received_local: str,
     invoices: list[dict],
 ) -> tuple[str, dict]:
+    reply = " ".join(body.lower().replace("’", "'").split())
+    if len(invoices) == 1 and TOMORROW_PROMISE.fullmatch(reply):
+        try:
+            due = datetime.fromisoformat(received_local).date() + timedelta(days=1)
+        except (ValueError, OverflowError):
+            pass
+        else:
+            return "rule:explicit-tomorrow-promise", {
+                "invoices": [{
+                    "invoice_no": invoices[0]["invoice_no"],
+                    "intent": "promise_to_pay",
+                    "promises": [{"amount": None, "date": due.isoformat()}],
+                    "dispute_reason": None,
+                }],
+                "claimed_amount": None,
+                "payment_reference": None,
+            }
     provider, model, url, headers, timeout = _provider_request()
     contents = {
         "subject": subject[:500],
@@ -219,6 +240,7 @@ def classify_reply(
                 {"role": "user", "content": serialized},
             ],
             "stream": False,
+            "think": False,
             "format": SCHEMA,
             "options": {"temperature": 0, "num_ctx": 8192},
         }
