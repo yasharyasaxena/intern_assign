@@ -2,6 +2,43 @@
 
 Run the commands from the repository root in PowerShell. Use Docker Desktop for the app and PostgreSQL. For a live email test, also have Node.js, `cloudflared` or an existing HTTPS tunnel, and inboxes you control.
 
+## Automated dashboard demo
+
+With Docker Desktop running and a classifier configured in `.env`, run this from the repository root.
+
+```powershell
+.\scripts\simulate.ps1
+```
+
+Open [the simulation workspace](http://localhost:3100). The script imports all 43 invoices, starts INV-101 through INV-105 and queues four replies. No need to click **Start chasing**. Live delivery is disabled, so the live email configuration warning is expected. The worker simulates reminder delivery and processes replies in the background. Check **Activity** and **Automation** for progress and retries.
+
+| Invoice | Simulated behavior |
+|---|---|
+| INV-101 | Promises payment tomorrow using the built-in rule |
+| INV-102 | Stays silent through follow-ups and final grace |
+| INV-103 | Disputes the amount |
+| INV-104 | Claims payment, requiring human review |
+| INV-105 | Acknowledges receipt while reminders continue |
+
+The last three replies use the configured classifier. Gemini sends reply text and invoice context to Google. For local inference use Ollama with the configured model running. Use `-EnvFile .env.smoke` to choose a different configuration. The override clears Resend credentials, disables email, and pins PostgreSQL to a dedicated database and volume. It uses ports 3100 and 8100 and requires Docker Compose 2.24.4 or newer for `!override`.
+
+For additional replies, choose one of these commands. Repeating the same case or identical custom text in a cycle skips duplicate processing.
+
+```powershell
+.\scripts\simulate.ps1 -SimulationArgs @('--invoice','INV-106','--reply','Will pay tomorrow.')
+.\scripts\simulate.ps1 -SimulationArgs @('--case','3','--case','5')
+```
+
+Stop the demo before using the same ports for a fresh project. Stopping preserves its database. Use a new project name beginning with `followup-sim-` for each clean run.
+
+```powershell
+.\scripts\simulate.ps1 -Stop
+.\scripts\simulate.ps1 -Project followup-sim-samples -SimulationArgs @('--all-cases')
+.\scripts\simulate.ps1 -Project followup-sim-samples -Stop
+```
+
+The 41 samples share invoice state and use today's receipt time, so earlier replies can affect later results and dates in the fixtures can be past due. For independent scoring see section 5. For real delivery with one Gmail account, follow [the Gmail responder guide](scripts/GMAIL.md) and use a separate live project.
+
 ## 1. Stop the old demo containers
 
 ```powershell

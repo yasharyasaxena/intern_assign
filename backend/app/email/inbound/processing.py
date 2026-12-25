@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.ai.classifier import classify_reply
 from app.ai.schemas import ClassificationError
 from app.core.database import get_engine
+from app.email import simulation
 from app.email.inbound.matching import Match, _address, _headers, _recipients, _safe_match, clean_body
 from app.email.inbound.receiving import ReceivingError, _retrieve
 from app.models import (
@@ -40,7 +41,7 @@ def _store_email(
     email_id = event.payload["email_id"]
     existing = session.scalar(
         select(EmailMessage).where(
-            EmailMessage.provider == "resend",
+            EmailMessage.provider == event.provider,
             EmailMessage.provider_message_id == email_id,
         )
     )
@@ -63,7 +64,13 @@ def _store_email(
             existing.customer_id, context["original"], rows,
             context.get("automatic", False), tuple(context.get("thread", [])),
         )
-    email = _retrieve(email_id)
+    if event.provider == "simulation":
+        simulation.require_simulation(session)
+        email = event.payload
+        inboxes, domain = simulation.inboxes(session), simulation.DOMAIN
+    else:
+        email = _retrieve(email_id)
+        inboxes, domain = None, None
     headers = _headers(email)
     sender = _address(email.get("from") or event.payload.get("from"))[:254]
     recipients = _recipients(email, event.payload)
@@ -72,7 +79,8 @@ def _store_email(
     ].replace("\x00", "")
     body = clean_body(email.get("text"), email.get("html"))
     match, ambiguity = _safe_match(
-        session, sender, recipients, headers, subject, body
+        session, sender, recipients, headers, subject, body,
+        inboxes=inboxes, inbound_domain=domain,
     )
     occurred_at = _occurred_at(email.get("created_at"), event.received_at)
     message_id = session.scalar(
@@ -81,7 +89,7 @@ def _store_email(
             customer_id=match.customer_id if match else None,
             inbound_event_id=event.id,
             direction="INBOUND",
-            provider="resend",
+            provider=event.provider,
             provider_message_id=email_id,
             message_id=email.get("message_id") or event.payload.get("message_id"),
             in_reply_to=headers.get("in-reply-to"),
@@ -153,6 +161,10 @@ def _classify(session: Session, message: EmailMessage, match: Match) -> None:
     apply_reply(session, message, analysis)
 
 
+def providers() -> tuple[str, ...]:
+    return ("resend", "simulation") if simulation.enabled() else ("resend",)
+
+
 def tick() -> None:
     """Process one due webhook and retain failures for bounded retries."""
     now = datetime.now(UTC)
@@ -160,7 +172,7 @@ def tick() -> None:
         event = session.scalar(
             select(InboundEvent)
             .where(
-                InboundEvent.provider == "resend",
+                InboundEvent.provider.in_(providers()),
                 InboundEvent.processed_at.is_(None),
                 InboundEvent.attempts < MAX_ATTEMPTS,
                 InboundEvent.available_at <= now,

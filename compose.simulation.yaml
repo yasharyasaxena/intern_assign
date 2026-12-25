@@ -1,0 +1,36 @@
+# Use with compose.yaml and a separate project name. Never inherit live mail
+# credentials or an external database URL from the selected environment file.
+x-simulation: &simulation
+  image: followup-agent-backend:simulation
+  environment:
+    DATABASE_URL: postgresql+psycopg://followup:followup@postgres:5432/followup_simulation
+    INBOX_SIMULATION: "1"
+    EMAIL_MODE: disabled
+    EMAIL_FROM: ""
+    INBOUND_DOMAIN: ""
+    TEST_INBOX_MAP: "{}"
+    RESEND_API_KEY: ""
+    RESEND_RECEIVING_API_KEY: ""
+    RESEND_WEBHOOK_SECRET: ""
+    SCHEDULER_INTERVAL_SECONDS: "1"
+
+services:
+  postgres:
+    environment:
+      POSTGRES_DB: followup_simulation
+      POSTGRES_USER: followup
+      POSTGRES_PASSWORD: followup
+    volumes:
+      - simulation-data:/var/lib/postgresql/data
+  migrate: *simulation
+  worker: *simulation
+  backend:
+    <<: *simulation
+    ports: !override
+      - "127.0.0.1:8100:8000"
+  frontend:
+    ports: !override
+      - "127.0.0.1:3100:3000"
+
+volumes:
+  simulation-data:

@@ -1,4 +1,5 @@
 import logging
+import os
 import signal
 from datetime import UTC, datetime
 from threading import Event, Thread
@@ -18,6 +19,10 @@ logger = logging.getLogger(__name__)
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
+    if os.getenv("INBOX_SIMULATION") == "1":
+        from app.email.simulation import tick as dispatch_reminders
+    else:
+        dispatch_reminders = process_outbound
     stop = Event()
 
     def request_stop(_signum: int, _frame: object) -> None:
@@ -40,7 +45,7 @@ def main() -> None:
             for label, operation in (
                 ("Reply processing", process_replies),
                 ("Promise expiration", expire_promises),
-                ("Email scheduling", process_outbound),
+                ("Email scheduling", dispatch_reminders),
             ):
                 if stop.is_set():
                     break

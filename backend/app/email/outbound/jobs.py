@@ -260,7 +260,9 @@ def _finish(
                 invoice.next_action_at = next_run
     session.add(ActivityLog(
         invoice_id=invoice.id, message_id=job.message_id, event_type="EMAIL_SUBMITTED",
-        reason=f"Email provider accepted playbook step {job.step}.",
+        reason=(f"Simulated playbook step {job.step}. No email sent."
+                if message and message.provider == "simulation"
+                else f"Email provider accepted playbook step {job.step}."),
         details={"job_id": job.id, "step": job.step},
     ))
 

@@ -94,7 +94,7 @@ Use **Needs attention** to confirm or reject payment claims, resolve disputes, r
 3. Resolve a dispute or reject a claim, then check the next scheduled reminder. Confirm a payment allocation and check the new balance and audit entry.
 4. Leave an invoice unanswered through the final grace period to see **No reply**. Send a simple acknowledgement on another invoice to see **No actionable reply** after its sequence finishes.
 
-The workspace uses the actual email workflow. Sample replies can be copied into test inboxes or run through the evaluation CLI.
+To automate replies, run `./scripts/simulate.ps1` from PowerShell for an [isolated dashboard demo](RUN_GUIDE.md#automated-dashboard-demo) or use the [one-account Gmail responder](scripts/GMAIL.md) for real delivery. The evaluation CLI remains available for classifier-only checks.
 
 ## Validate
 

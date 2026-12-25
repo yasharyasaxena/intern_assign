@@ -19,7 +19,7 @@ def _health_snapshot(session: Session, now: datetime) -> dict:
         )
 
     unprocessed = select(InboundEvent.id).where(
-        InboundEvent.provider == "resend",
+        InboundEvent.provider.in_(processing.providers()),
         InboundEvent.processed_at.is_(None),
     )
     failed_inbound = unprocessed.where(InboundEvent.attempts >= processing.MAX_ATTEMPTS)
@@ -78,7 +78,7 @@ def retry_inbound(session: Session, event_id: int, now: datetime) -> None:
     event = session.scalar(
         select(InboundEvent).where(InboundEvent.id == event_id).with_for_update()
     )
-    if not event or event.provider != "resend":
+    if not event or event.provider not in processing.providers():
         raise ValueError("Inbound event not found.")
     if event.processed_at is not None or event.attempts < processing.MAX_ATTEMPTS:
         raise ValueError(
