@@ -146,12 +146,15 @@ function DecisionControls({ invoice, review, onDecision }: {
   return (
     <div className="detail-section decisions">
       <h3>Review decision</h3>
+      {status === "PAYMENT_REVIEW" && review.fullyAllocated && (
+        <p className="muted">The full claimed amount was allocated to other invoices. No amount remains for {invoice.invoiceNumber}.</p>
+      )}
       {!onDecision && <p className="muted">Decisions are unavailable until the workspace is connected to invoice actions.</p>}
       {!form && (
         <div className="decision-buttons">
           {status === "PAYMENT_REVIEW" ? (
             <>
-              {(requiresAllocation || canConfirmFull) && <button type="button" className="button primary" disabled={blocked} onClick={() => {
+              {!review.fullyAllocated && (requiresAllocation || canConfirmFull) && <button type="button" className="button primary" disabled={blocked} onClick={() => {
                 if (requiresAllocation) {
                   setForm("allocate");
                   setError("");
@@ -159,8 +162,8 @@ function DecisionControls({ invoice, review, onDecision }: {
                   void submit({ action: "confirm_payment" });
                 }
               }}>{requiresAllocation ? "Allocate payment" : "Confirm full payment"}</button>}
-              {canConfirmPartial && <button type="button" className="button" disabled={blocked} onClick={() => { setForm("partial"); setError(""); }}>Record partial payment</button>}
-              <button type="button" className="button" disabled={blocked} onClick={() => void submit({ action: "payment_not_received" })}>Payment not received</button>
+              {!review.fullyAllocated && canConfirmPartial && <button type="button" className="button" disabled={blocked} onClick={() => { setForm("partial"); setError(""); }}>Record partial payment</button>}
+              <button type="button" className="button" disabled={blocked} onClick={() => void submit({ action: "payment_not_received" })}>Payment not received for {invoice.invoiceNumber}</button>
             </>
           ) : (
             <>
@@ -176,7 +179,7 @@ function DecisionControls({ invoice, review, onDecision }: {
             <label>Closing note<textarea name="note" required rows={3} disabled={pending} /></label>
           ) : form === "allocate" ? (
             <>
-              <p className="muted">Enter the amount received against each invoice.</p>
+              <p className="muted">Enter amounts only for invoices you want to confirm. Blank or zero amounts leave those invoices under review.</p>
               {candidates.map((candidate) => (
                 <label key={candidate.invoiceId}>{candidate.invoiceNumber} · {money(candidate.outstanding)} outstanding<input name={candidate.invoiceId} type="number" min="0" step="0.01" max={candidate.outstanding} disabled={pending} /></label>
               ))}

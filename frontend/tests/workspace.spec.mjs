@@ -85,6 +85,27 @@ test("leaves live campaign startup disabled without credentials", async (context
   assert.deepEqual({ ready, chasing, configured }, { ready: expectedReady, chasing: 0, configured: false });
 });
 
+test("rejects only INV-102 on a shared payment reply", { skip: process.env.E2E_SHARED_PAYMENT !== "1" }, async (context) => {
+  const page = await openWorkspace(context);
+  const status = await (await page.request.get("/api/v1/automation/status")).json();
+  assert.equal(status.configured, false, "Use an isolated database with email disabled");
+  const queue = page.getByRole("region", { name: "Review queue" });
+  const first = queue.getByRole("button", { name: /INV-101/ });
+  const second = queue.getByRole("button", { name: /INV-102/ });
+  await first.waitFor();
+  await second.click();
+  await page.getByRole("button", { name: "Payment not received for INV-102", exact: true }).click();
+  await second.waitFor({ state: "detached" });
+  await page.getByRole("button", { name: "Confirm full payment", exact: true }).waitFor();
+  const data = await (await page.request.get("/api/v1/workspace")).json();
+  const invoice = (number) => data.invoices.find((row) => row.invoiceNumber === number);
+  assert.equal(invoice("INV-101").status, "PAYMENT_REVIEW");
+  assert.equal(invoice("INV-102").status, "CHASING");
+  for (const number of ["INV-101", "INV-102"]) {
+    assert.equal(invoice(number).outstanding, invoice(number).amount);
+  }
+});
+
 test("resolves a seeded dispute and resumes chasing", { skip: !disputeInvoice }, async (context) => {
   const page = await openWorkspace(context);
   const response = await page.request.get("/api/v1/automation/status");

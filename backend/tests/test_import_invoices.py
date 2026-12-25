@@ -165,6 +165,79 @@ class PostgresImportTests(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count(Invoice.id))), 43)
             self.assertEqual(session.scalar(select(func.count(ActivityLog.id))), 43)
 
+    def _shared_payment(self, amount=None):
+        from app.models import ReviewTask
+        from app.services.replies import apply_reply
+
+        import_invoices(FIXTURE, self.engine)
+        with Session(self.engine) as session, session.begin():
+            invoices = session.scalars(select(Invoice).where(
+                Invoice.invoice_no.in_(["INV-101", "INV-102"])
+            ).order_by(Invoice.invoice_no)).all()
+            for invoice in invoices:
+                invoice.status = InvoiceStatus.CHASING
+            message = EmailMessage(
+                direction="INBOUND", customer_id=invoices[0].customer_id,
+                sender="test@example.org", recipients=["agent@example.org"],
+                subject="Payment", body="Paid all invoices", occurred_at=datetime.now(UTC),
+            )
+            session.add(message)
+            session.flush()
+            apply_reply(session, message, {
+                "claimed_amount": amount,
+                "invoices": [{"invoice_no": i.invoice_no, "intent": "payment_claim"} for i in invoices],
+            })
+            return [(i.id, session.scalar(select(ReviewTask.id).where(
+                ReviewTask.invoice_id == i.id))) for i in invoices]
+
+    def test_reject_only_selected_invoice_then_confirm_sibling(self):
+        from app.api.reviews import Decision
+        from app.models import PaymentClaim
+        from app.services.reviews import resolve
+        from app.services.workspace import load_workspace
+
+        (first, a), (second, b) = self._shared_payment()
+        with Session(self.engine) as session, session.begin():
+            resolve(session, b, Decision(action="payment_not_received"))
+            self.assertEqual(session.get(Invoice, second).status, InvoiceStatus.CHASING)
+            untouched = session.get(Invoice, first)
+            self.assertEqual(untouched.status, InvoiceStatus.PAYMENT_REVIEW)
+            self.assertIsNone(untouched.next_action_at)
+            self.assertEqual(untouched.paid_amount_inr, 0)
+            self.assertEqual(session.scalar(select(PaymentClaim.status)), "PENDING")
+            self.assertEqual(session.scalars(select(ActivityLog.invoice_id).where(
+                ActivityLog.event_type == "REVIEW_RESOLVED")).all(), [second])
+        remaining, = load_workspace()["reviews"]
+        self.assertEqual(remaining["id"], str(a))
+        self.assertEqual([c["invoiceId"] for c in remaining["allocationCandidates"]], [str(first)])
+        with Session(self.engine) as session, session.begin():
+            resolve(session, a, Decision(action="confirm_payment"))
+            self.assertEqual(session.get(Invoice, first).status, InvoiceStatus.PAID)
+            self.assertEqual(session.get(Invoice, second).paid_amount_inr, 0)
+            self.assertEqual(session.scalar(select(PaymentClaim.status)), "CONFIRMED")
+
+    def test_single_allocation_keeps_other_review_and_prevents_double_credit(self):
+        from app.api.reviews import Decision
+        from app.models import PaymentClaim
+        from app.services.lifecycle import Conflict
+        from app.services.reviews import resolve
+        from app.services.workspace import load_workspace
+
+        (first, a), (second, b) = self._shared_payment("75090")
+        with Session(self.engine) as session, session.begin():
+            resolve(session, a, Decision(action="confirm_payment", allocations=[
+                {"invoiceId": str(first), "amount": "75090"},
+            ]))
+            self.assertEqual(session.get(Invoice, second).status, InvoiceStatus.PAYMENT_REVIEW)
+        remaining, = load_workspace()["reviews"]
+        self.assertTrue(remaining["fullyAllocated"])
+        with Session(self.engine) as session, session.begin():
+            with self.assertRaises(Conflict):
+                resolve(session, b, Decision(action="confirm_payment"))
+            resolve(session, b, Decision(action="payment_not_received"))
+            self.assertEqual(session.scalar(select(PaymentClaim.status)), "CONFIRMED")
+            self.assertEqual(session.get(Invoice, second).paid_amount_inr, 0)
+
     def test_mixed_reply_preserves_remaining_promise_after_payment(self) -> None:
         from app.services.lifecycle import Conflict
         from app.services.replies import apply_reply

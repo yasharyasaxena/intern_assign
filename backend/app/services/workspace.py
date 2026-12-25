@@ -9,6 +9,7 @@ from app.models import (
     EmailMessage,
     Invoice,
     MessageInvoice,
+    PaymentAllocation,
     PaymentClaim,
     PaymentPromise,
     ReviewTask,
@@ -56,6 +57,9 @@ def load_workspace():
         claims = {claim.source_message_id: claim for claim in session.scalars(
             select(PaymentClaim).where(PaymentClaim.source_message_id.in_(sources), PaymentClaim.status == "PENDING"),
         )}
+        allocated = set(session.scalars(select(PaymentAllocation.claim_id).where(
+            PaymentAllocation.claim_id.in_([claim.id for claim in claims.values()]),
+        )))
         groups = {}
         for task in tasks:
             if task.kind == "PAYMENT_REVIEW" and task.invoice_id in invoices:
@@ -78,6 +82,7 @@ def load_workspace():
                 "reason": task.reason, "createdAt": task.created_at,
                 "reply": msg.body if msg else None,
                 "claimedAmount": float(claim.amount_inr) if claim and claim.amount_inr is not None else None,
+                "fullyAllocated": bool(claim and claim.amount_inr is not None and claim.id in allocated),
                 "allocationCandidates": groups.get(task.source_message_id, []) if task.kind == "PAYMENT_REVIEW" else [],
                 "promiseDate": promise.promised_date if promise else None,
                 "promiseAmount": float(promise.amount_inr) if promise else None,

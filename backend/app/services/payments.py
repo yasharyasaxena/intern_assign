@@ -34,7 +34,13 @@ def resolve_payment(session, task, tasks, invoices, payload, now):
     if action not in ("confirm_payment", "confirm_partial_payment", "payment_not_received"):
         raise ValueError("Choose a payment verification action")
     confirmation = action != "payment_not_received"
+    previously_allocated = session.scalar(select(PaymentAllocation.id).where(
+        PaymentAllocation.claim_id == claim.id,
+    ).limit(1)) is not None
+    resolved_ids = {invoice.id}
     if confirmation:
+        if claim.amount_inr is not None and previously_allocated:
+            raise Conflict("The full claimed amount has already been allocated")
         allowed = {str(item.invoice_id): invoices[item.invoice_id] for item in tasks
                    if item.status == "OPEN" and invoices[item.invoice_id].status not in TERMINAL}
         allocations = [(item.invoiceId, item.amount) for item in payload.allocations or []]
@@ -58,6 +64,7 @@ def resolve_payment(session, task, tasks, invoices, payload, now):
             total += value
         if claim.amount_inr is not None and total != claim.amount_inr:
             raise ValueError("Allocations must add up to the claimed payment amount")
+        resolved_ids = {target.id for target, _ in changes}
         for target, value in changes:
             target.paid_amount_inr += value
             session.add(PaymentAllocation(claim_id=claim.id, invoice_id=target.id, amount_inr=value))
@@ -77,14 +84,13 @@ def resolve_payment(session, task, tasks, invoices, payload, now):
                     if item.kind == "PROMISE_OVERDUE":
                         finish(item, "Overdue promise fulfilled", now)
             audit(session, target, "PAYMENT_CONFIRMED", note or "Reviewer confirmed the payment allocation")
-        claim.status = "CONFIRMED"
-    else:
-        claim.status = "REJECTED"
-    claim.resolved_at = now
     for item in tasks:
-        if item.status != "OPEN":
+        if item.status != "OPEN" or item.invoice_id not in resolved_ids:
             continue
         finish(item, note or action, now)
         target = invoices[item.invoice_id]
         audit(session, target, "REVIEW_RESOLVED", note or action.replace("_", " "))
         recalculate(session, target, now, resume=True)
+    if not any(item.status == "OPEN" for item in tasks):
+        claim.status = "CONFIRMED" if confirmation or previously_allocated else "REJECTED"
+        claim.resolved_at = now

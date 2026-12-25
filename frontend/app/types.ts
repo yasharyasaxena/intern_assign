@@ -40,6 +40,7 @@ export interface Review {
   createdAt?: string;
   reply?: string | null;
   claimedAmount?: number | null;
+  fullyAllocated?: boolean;
   allocationCandidates?: { invoiceId: string; invoiceNumber: string; outstanding: number }[];
   promiseDate?: string | null;
   promiseAmount?: number | null;
