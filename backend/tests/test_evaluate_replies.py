@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from app.cli.evaluate_replies import FIXTURE_DIR, REFERENCE_TIME, completed_cases, main
+from app.cli.evaluate_replies import FIXTURE_DIR, REFERENCE_TIME, completed_cases, grade, load_cases, main
 
 
 class ResumeTests(unittest.TestCase):
@@ -15,7 +15,7 @@ class ResumeTests(unittest.TestCase):
         model = "gemini:fixture"
         saved = {"id": 1, "intents_match": True, "targets_match": True}
         report = {
-            "model": model,
+            "model": model, "context": "customer-v1",
             "receipt_time": REFERENCE_TIME,
             "cases": [saved, {"id": 3, "error": "HTTP 429"}],
         }
@@ -63,3 +63,12 @@ class ResumeTests(unittest.TestCase):
             }), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "same model"):
                 completed_cases(report, "gemini:fixture")
+
+    def test_customer_wide_candidates_do_not_leak_expected_targets(self):
+        folder = FIXTURE_DIR if FIXTURE_DIR.is_dir() else Path("/data")
+        case = load_cases(folder / "sample_replies.md", folder / "invoices.csv")[0]
+        self.assertEqual({row["invoice_no"] for row in case.candidates}, {"INV-101", "INV-102"})
+        self.assertEqual(case.invoice_numbers, {"INV-101"})
+        prediction = {"invoices": [{"invoice_no": "INV-102", "intent": "promise_to_pay",
+                                     "promises": [], "dispute_reason": None}]}
+        self.assertFalse(grade(case, prediction)["targets_match"])

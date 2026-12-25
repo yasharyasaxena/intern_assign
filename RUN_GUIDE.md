@@ -83,6 +83,25 @@ For another run, use a new project name and reply to its newest reminder emails.
 
 ## 5. Simulate the numbered replies without email
 
+### Replay the email workflow
+
+Run from the repository root in PowerShell. Use the rebuilt backend image and the same Compose project as above. Set `LLM_PROVIDER=gemini` and configure `GEMINI_MODEL` and `GEMINI_API_KEY` for Gemini. The simulator uses an in-memory SQLite database and never calls Resend or updates the workspace. It renders 43 initial reminders, creates replies with quoted history, cleans the text and matches the customer and invoice before classification. It bypasses network delivery, webhook signatures and downstream invoice updates.
+
+```powershell
+New-Item -ItemType Directory -Force .\evaluation-results | Out-Null
+$report = "simulation-$(Get-Date -Format yyyyMMdd-HHmmss).json"
+docker compose --env-file .env.smoke -p $project exec -T backend python -m app.cli.simulate_emails --live --output /tmp/$report
+docker compose --env-file .env.smoke -p $project cp backend:/tmp/$report .\evaluation-results\$report
+```
+
+Omit `--live` for an offline matching check. A live run sends sample text and invoice context to the configured model. The command saves each case atomically. If interrupted, repeat the command with the same report path and `--resume` before removing the container. Retryable HTTP 429/503 responses get two retries. Increase `--interval` if needed. Copy the report again after resuming. Reports contain customer text and predictions. Keep them in the ignored `evaluation-results/` folder.
+
+Use `--case 11 --case 32 --group-subjects` to test subjects naming several invoices. By default the simulator replies to the first listed invoice for these cases. Group subjects supply extra evidence, so compare them separately. Run offline validation again with `--replay /tmp/$report --output /tmp/rescored.json` in place of the live flags. Use identical fixtures, prompt and case selection.
+
+The JSON separates raw model responses from accepted statements. The combined score requires both the expected intent set and target set. The reviewed score also accounts for sample 2 mentioning both Sharma invoices. Missing cases and rejected outputs count as misses. Inspect per-case statements for amounts, dates and assignments.
+
+### Evaluate text directly
+
 Use the evaluator to test the model on the supplied text. The command loads all fixture invoices directly and does not depend on the four imported into the workspace. It uses a fixed receipt date of **22 Dec 2026** so relative promises can be scored consistently.
 
 View the expected cases without calling a model:
@@ -105,7 +124,7 @@ docker compose --env-file .env.smoke -p $project exec -T backend python -m app.c
     Set-Content -Encoding UTF8 .\evaluation-results\sample-replies.json
 ```
 
-The report compares intent and invoice targets, plus selected claim amounts and promise dates. The evaluator supplies the matched invoice context and leaves the database and email untouched. It tests classification. The real-email walkthrough tests inbox matching, webhook delivery, and invoice state changes. The workspace has no text boxes for injecting simulated replies.
+The report compares intent and invoice targets, plus selected claim amounts and promise dates. The evaluator supplies all invoices for the sample customer. Single-invoice headings identify the original thread. Multi-invoice headings leave the original unset. Expected targets are scored separately. Start a new report for this version because older reports used preselected targets. Evaluation leaves the database and email untouched. The real-email walkthrough tests inbox matching, webhook delivery, and invoice state changes. The workspace has no text boxes for injecting simulated replies.
 
 If Gemini returns HTTP 429, check the project's [rate limits](https://ai.google.dev/gemini-api/docs/rate-limits). Use `--interval 15` to space requests by at least 15 seconds. A daily quota still needs to reset before you resume. Save the earlier JSON report as `evaluation-results/sample-replies.json`, then resume with the same configured model:
 

@@ -7,7 +7,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from app.ai.providers import gemini, ollama
 from app.ai.schemas import ClassificationError
-from app.ai.validation import validate_analysis
+from app.ai.references import mentions, resolve_statements
 
 
 TOMORROW_PROMISE = re.compile(
@@ -34,23 +34,30 @@ def classifier_identity() -> str:
     return f"{provider}:{model}"
 
 
-def classify_reply(
+def extract_reply(
     *,
     body: str,
     subject: str,
     received_local: str,
     invoices: list[dict],
+    original_invoice: str | None = None,
+    thread_invoices: tuple[str, ...] = (),
 ) -> tuple[str, dict]:
     reply = " ".join(body.lower().replace("’", "'").split())
-    if len(invoices) == 1 and TOMORROW_PROMISE.fullmatch(reply):
+    if not thread_invoices and original_invoice is None and len(invoices) == 1:
+        original_invoice = invoices[0]["invoice_no"]
+    active = {i["invoice_no"] for i in invoices if i.get("status") not in {"READY", "CLOSED", "PAID"}}
+    if original_invoice in active and TOMORROW_PROMISE.fullmatch(reply):
         try:
             due = datetime.fromisoformat(received_local).date() + timedelta(days=1)
         except (ValueError, OverflowError):
             pass
         else:
             return "rule:explicit-tomorrow-promise", {
-                "invoices": [{
-                    "invoice_no": invoices[0]["invoice_no"],
+                "statements": [{
+                    "reference_type": "original",
+                    "invoice_numbers": [original_invoice],
+                    "evidence": body,
                     "intent": "promise_to_pay",
                     "promises": [{"amount": None, "date": due.isoformat()}],
                     "dispute_reason": None,
@@ -63,6 +70,9 @@ def classify_reply(
         "subject": subject[:500],
         "reply": body[:24000],
         "receipt_time_asia_kolkata": received_local,
+        "original_invoice": original_invoice,
+        "thread_invoices": list(thread_invoices),
+        "explicit_invoice_mentions": sorted(mentions(body)),
         "invoice_candidates": invoices,
     }
     serialized = json.dumps(contents, ensure_ascii=False)
@@ -86,4 +96,17 @@ def classify_reply(
         raise ClassificationError("Classifier request could not be completed") from exc
     except (AttributeError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise ClassificationError("Classifier returned an invalid response") from exc
-    return f"{provider}:{model}", validate_analysis(result, {item["invoice_no"] for item in invoices})
+    return f"{provider}:{model}", result
+
+
+def classify_reply(
+    *, body: str, subject: str, received_local: str, invoices: list[dict],
+    original_invoice: str | None = None, thread_invoices: tuple[str, ...] = (),
+) -> tuple[str, dict]:
+    if not thread_invoices and original_invoice is None and len(invoices) == 1:
+        original_invoice = invoices[0]["invoice_no"]
+    model, raw = extract_reply(
+        body=body, subject=subject, received_local=received_local, invoices=invoices,
+        original_invoice=original_invoice, thread_invoices=thread_invoices,
+    )
+    return model, resolve_statements(raw, body, invoices, original_invoice, thread_invoices)

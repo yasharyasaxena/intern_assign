@@ -22,10 +22,14 @@ _STRING = {"type": "string"}
 _NULLABLE_STRING = {"type": ["string", "null"]}
 SCHEMA = _object(
     {
-        "invoices": _array(
+        "statements": _array(
             _object(
                 {
-                    "invoice_no": _STRING,
+                    "reference_type": {"type": "string", "enum": [
+                        "original", "explicit", "group", "relative", "ambiguous",
+                    ]},
+                    "invoice_numbers": _array(_STRING),
+                    "evidence": _STRING,
                     "intent": {"type": "string", "enum": sorted(INTENTS)},
                     "promises": _array(
                         _object(

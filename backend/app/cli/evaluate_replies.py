@@ -1,4 +1,4 @@
-"""Evaluate classification with pre-matched fixtures and a fixed receipt date."""
+"""Evaluate classification with customer-wide candidates and a fixed receipt date."""
 
 import argparse
 import csv
@@ -92,16 +92,17 @@ class Case:
     body: str
     candidates: list[dict]
     expected_intents: set[str]
+    invoice_numbers: set[str]
 
     @property
-    def invoice_numbers(self) -> set[str]:
-        return {candidate["invoice_no"] for candidate in self.candidates}
+    def original(self) -> str | None:
+        return next(iter(self.invoice_numbers)) if len(self.invoice_numbers) == 1 else None
 
 
 def load_cases(samples: Path, invoices_csv: Path) -> list[Case]:
     with invoices_csv.open(encoding="utf-8-sig", newline="") as source:
-        amounts = {
-            row["invoice_no"]: row["amount_inr"] for row in csv.DictReader(source)
+        rows = {
+            row["invoice_no"]: row for row in csv.DictReader(source)
         }
     document = samples.read_text(encoding="utf-8-sig")
     headings = list(HEADINGS.finditer(document))
@@ -133,18 +134,22 @@ def load_cases(samples: Path, invoices_csv: Path) -> list[Case]:
                     {
                         "invoice_no": number,
                         "status": "CHASING",
-                        "outstanding": amounts[number],
+                        "outstanding": row["amount_inr"],
+                        "invoice_date": row["invoice_date"],
+                        "due_date": row["due_date"],
                     }
-                    for number in numbers
+                    for number, row in rows.items()
+                    if row["customer"] == rows[numbers[0]]["customer"]
                 ],
                 {INTENT_NAMES[intent] for intent in expected},
+                set(numbers),
             )
         )
     return cases
 
 
 def grade(case: Case, prediction: dict) -> dict:
-    analysis = validate_analysis(prediction, case.invoice_numbers)
+    analysis = validate_analysis(prediction, {row["invoice_no"] for row in case.candidates})
     entries = analysis["invoices"]
     intents = {entry["intent"] for entry in entries}
     result = {
@@ -175,10 +180,11 @@ def completed_cases(path: Path, model: str) -> dict[int, dict]:
     report = json.loads(path.read_text(encoding="utf-8-sig"))
     if (
         not isinstance(report, dict)
+        or report.get("context") != "customer-v1"
         or report.get("model") != model
         or report.get("receipt_time") != REFERENCE_TIME
     ):
-        raise ValueError("Resume report must use the same model and reference time")
+        raise ValueError("Resume report must use the same model, reference time and customer-v1 context")
     cases = report.get("cases")
     if not isinstance(cases, list):
         raise ValueError("Resume report must contain a cases array")
@@ -249,6 +255,7 @@ def main() -> None:
                         {
                             "id": case.number,
                             "candidates": case.candidates,
+                            "original_invoice": case.original,
                             "expected_intents": sorted(case.expected_intents),
                         }
                         for case in cases
@@ -282,6 +289,7 @@ def main() -> None:
                     subject="",
                     received_local=REFERENCE_TIME,
                     invoices=case.candidates,
+                    original_invoice=case.original,
                 )
             else:
                 prediction = predictions[str(case.number)]
@@ -299,6 +307,7 @@ def main() -> None:
             {
                 "receipt_time": REFERENCE_TIME,
                 "model": model,
+                "context": "customer-v1",
                 "cases": results,
                 "summary": {
                     name: {

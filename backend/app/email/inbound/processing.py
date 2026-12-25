@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.ai.classifier import classify_reply
 from app.ai.schemas import ClassificationError
 from app.core.database import get_engine
-from app.email.inbound.matching import _address, _headers, _recipients, _safe_match, clean_body
+from app.email.inbound.matching import Match, _address, _headers, _recipients, _safe_match, clean_body
 from app.email.inbound.receiving import ReceivingError, _retrieve
 from app.models import (
     ActivityLog,
@@ -36,7 +36,7 @@ def _occurred_at(value: object, fallback: datetime) -> datetime:
 
 def _store_email(
     session: Session, event: InboundEvent
-) -> tuple[EmailMessage | None, list[Invoice]]:
+) -> tuple[EmailMessage | None, Match | None]:
     email_id = event.payload["email_id"]
     existing = session.scalar(
         select(EmailMessage).where(
@@ -46,16 +46,23 @@ def _store_email(
     )
     if existing is not None:
         if existing.inbound_event_id != event.id:
-            return None, []
-        targets = list(
-            session.scalars(
-                select(Invoice)
-                .join(MessageInvoice, MessageInvoice.invoice_id == Invoice.id)
-                .where(MessageInvoice.message_id == existing.id)
-                .order_by(Invoice.id)
-            )
+            return None, None
+        # Reuse the verified context, never broaden a retry to newly imported invoices.
+        context = event.payload.get("_verified_match")
+        if context is None:
+            ids = list(session.scalars(select(MessageInvoice.invoice_id).where(
+                MessageInvoice.message_id == existing.id
+            )))
+            context = {"ids": ids, "original": None}
+        rows = list(session.scalars(select(Invoice).where(
+            Invoice.customer_id == existing.customer_id, Invoice.id.in_(context["ids"])
+        ).order_by(Invoice.id)))
+        if not rows or len(rows) != len(context["ids"]):
+            raise ValueError("Stored reply context is unavailable")
+        return existing, Match(
+            existing.customer_id, context["original"], rows,
+            context.get("automatic", False), tuple(context.get("thread", [])),
         )
-        return existing, targets
     email = _retrieve(email_id)
     headers = _headers(email)
     sender = _address(email.get("from") or event.payload.get("from"))[:254]
@@ -64,14 +71,14 @@ def _store_email(
         :3000
     ].replace("\x00", "")
     body = clean_body(email.get("text"), email.get("html"))
-    targets, ambiguity = _safe_match(
+    match, ambiguity = _safe_match(
         session, sender, recipients, headers, subject, body
     )
     occurred_at = _occurred_at(email.get("created_at"), event.received_at)
     message_id = session.scalar(
         insert(EmailMessage)
         .values(
-            customer_id=targets[0].customer_id if targets else None,
+            customer_id=match.customer_id if match else None,
             inbound_event_id=event.id,
             direction="INBOUND",
             provider="resend",
@@ -88,9 +95,9 @@ def _store_email(
         .returning(EmailMessage.id)
     )
     if message_id is None:
-        return None, []
+        return None, None
     message = session.get(EmailMessage, message_id)
-    if not targets:
+    if not match:
         session.add(
             ActivityLog(
                 message_id=message_id,
@@ -98,74 +105,50 @@ def _store_email(
                 reason=ambiguity,
             )
         )
-        return message, []
-    for invoice in targets:
-        session.add(MessageInvoice(message_id=message_id, invoice_id=invoice.id))
-        session.add(
-            ActivityLog(
-                invoice_id=invoice.id,
-                message_id=message_id,
-                event_type="REPLY_RECEIVED",
-                reason="Received a reply from the mapped customer inbox",
-            )
-        )
-    if headers.get("auto-submitted", "no").lower().split(";")[0].strip() != "no":
-        model = "automatic"
-        session.add(
-            ReplyAnalysis(
-                message_id=message_id,
-                model=model,
-                result=_other_reply(targets),
-            )
-        )
-    return message, targets
+        return message, None
+    event.payload = {**event.payload, "_verified_match": {
+        "ids": [row.id for row in match.candidates],
+        "original": match.original,
+        "automatic": match.automatic,
+        "thread": list(match.thread),
+    }}
+    return message, match
 
 
-def _other_reply(targets: list[Invoice]) -> dict:
-    return {
-        "invoices": [
-            {
-                "invoice_no": invoice.invoice_no,
-                "intent": "other",
-                "promises": [],
-                "dispute_reason": None,
-            }
-            for invoice in targets
-        ],
-        "claimed_amount": None,
-        "payment_reference": None,
-    }
-
-
-def _classify(session: Session, message: EmailMessage, targets: list[Invoice]) -> None:
+def _classify(session: Session, message: EmailMessage, match: Match) -> None:
     from app.services.replies import apply_reply
 
-    existing = session.scalar(
-        select(ReplyAnalysis).where(ReplyAnalysis.message_id == message.id)
-    )
+    candidates = match.candidates
+    existing = session.scalar(select(ReplyAnalysis).where(ReplyAnalysis.message_id == message.id))
     if existing:
-        apply_reply(session, message, existing.result)
-        return
-    if not message.body:
+        analysis = existing.result
+    elif not message.body or match.automatic:
         model = "automatic"
-        analysis = _other_reply(targets)
+        analysis = {
+            "invoices": [{"invoice_no": match.original, "intent": "other",
+                          "promises": [], "dispute_reason": None}] if match.original else [],
+            "claimed_amount": None, "payment_reference": None,
+        }
     else:
         model, analysis = classify_reply(
-            subject=message.subject,
-            body=message.body,
+            subject=message.subject, body=message.body,
             received_local=message.occurred_at.astimezone(INDIA).isoformat(),
-            invoices=[
-                {
-                    "invoice_no": invoice.invoice_no,
-                    "status": invoice.status.value,
-                    "outstanding": str(invoice.amount_inr - invoice.paid_amount_inr),
-                }
-                for invoice in targets
-            ],
+            **match.classifier_context(),
         )
-    session.add(
-        ReplyAnalysis(message_id=message.id, model=model[:100], result=analysis)
-    )
+    if not existing:
+        session.add(ReplyAnalysis(message_id=message.id, model=model[:100], result=analysis))
+    numbers = {item["invoice_no"] for item in analysis["invoices"]}
+    if not numbers or any(item["reference_type"] == "ambiguous" for item in analysis.get("statements", [])):
+        session.add(ActivityLog(message_id=message.id, event_type="AMBIGUOUS_REPLY",
+                                reason="Unresolved invoice reference. Only clear statements were applied."))
+    for invoice in candidates:
+        if invoice.invoice_no in numbers:
+            session.execute(insert(MessageInvoice).values(
+                message_id=message.id, invoice_id=invoice.id
+            ).on_conflict_do_nothing())
+            session.add(ActivityLog(invoice_id=invoice.id, message_id=message.id,
+                                    event_type="REPLY_RECEIVED",
+                                    reason="Received a reply from the mapped customer inbox"))
     session.flush()
     apply_reply(session, message, analysis)
 
@@ -191,10 +174,10 @@ def tick() -> None:
         event.attempts += 1
         try:
             with session.begin_nested():
-                message, targets = _store_email(session, event)
-            if message is not None and targets:
+                message, match = _store_email(session, event)
+            if message is not None and match:
                 with session.begin_nested():
-                    _classify(session, message, targets)
+                    _classify(session, message, match)
         except (ReceivingError, ClassificationError, ValueError) as exc:
             event.last_error = str(exc)[:500]
             if event.attempts >= MAX_ATTEMPTS:

@@ -299,3 +299,93 @@ class PostgresImportTests(unittest.TestCase):
                 session.add(MessageInvoice(message_id=msg.id, invoice_id=invoice.id))
         result = invoice_messages(targets[0])
         self.assertEqual([row["subject"] for row in result["messages"]], ["INV-101"])
+
+    def test_customer_context_is_not_a_list_of_conversation_targets(self):
+        import json
+        from app.ai.schemas import ClassificationError
+        from app.email.inbound.processing import tick
+        from app.email.inbound.receiving import _persist_webhook
+        from app.models import InboundEvent, MessageInvoice, PaymentClaim, PaymentPromise, ReplyAnalysis
+
+        import_invoices(FIXTURE, self.engine)
+        deadline = datetime(2027, 1, 1, tzinfo=UTC)
+        with Session(self.engine) as session, session.begin():
+            for row in session.scalars(select(Invoice).where(
+                Invoice.invoice_no.in_(["INV-101", "INV-102", "INV-103"])
+            )):
+                row.status = InvoiceStatus.CHASING
+                row.next_action_at = deadline
+                row.reply_token = row.invoice_no.lower()
+        address = "shared@controlled.site"
+        config = {
+            "INBOUND_DOMAIN": "incoming.controlled.site",
+            "TEST_INBOX_MAP": json.dumps({"Sharma Traders": address, "Kaveri Steel Works": address}),
+            "LLM_PROVIDER": "ollama",
+        }
+        first = "Paid INV-102"
+        second = "will pay one of the others tomorrow"
+        email = {
+            "email_id": "mixed", "from": address, "to": ["invoice-inv-101@incoming.controlled.site"],
+            "subject": "Re: INV-101", "text": first + " and " + second,
+        }
+        result = {"statements": [
+            {"intent": "payment_claim", "reference_type": "explicit", "evidence": first,
+             "invoice_numbers": ["INV-102"], "promises": [], "dispute_reason": None},
+            {"intent": "promise_to_pay", "reference_type": "ambiguous", "evidence": second,
+             "invoice_numbers": [], "promises": [{"amount": None, "date": "2027-01-02"}],
+             "dispute_reason": None},
+        ], "claimed_amount": None, "payment_reference": None}
+        response = {"done": True, "message": {"content": json.dumps(result)}}
+        with (
+            patch.dict(os.environ, config),
+            patch("app.email.inbound.processing._retrieve", return_value=email) as retrieve,
+            patch("app.ai.classifier.build_opener") as opener,
+        ):
+            opener.return_value.open.side_effect = [
+                ClassificationError("Temporary outage"), io.BytesIO(json.dumps(response).encode())
+            ]
+            _persist_webhook("mixed", email)
+            tick()
+            with Session(self.engine) as session, session.begin():
+                event = session.scalar(select(InboundEvent))
+                self.assertEqual(event.attempts, 1)
+                self.assertIsNone(session.scalar(select(MessageInvoice)))
+                event.available_at = datetime(2020, 1, 1, tzinfo=UTC)
+            tick()
+            tick()
+            self.assertEqual(retrieve.call_count, 1)
+            self.assertEqual(opener.return_value.open.call_count, 2)
+            request = json.loads(opener.return_value.open.call_args.args[0].data)
+            context = json.loads(request["messages"][1]["content"])
+            self.assertEqual(context["original_invoice"], "INV-101")
+            self.assertEqual([r["invoice_no"] for r in context["invoice_candidates"]], ["INV-101", "INV-102"])
+            self.assertEqual(context["invoice_candidates"][0]["invoice_date"], "2026-10-31")
+        with Session(self.engine) as session:
+            rows = list(session.scalars(select(Invoice).order_by(Invoice.invoice_no).limit(3)))
+            self.assertEqual([i.status for i in rows], [
+                InvoiceStatus.CHASING, InvoiceStatus.PAYMENT_REVIEW, InvoiceStatus.CHASING,
+            ])
+            self.assertEqual(rows[0].next_action_at, deadline)
+            self.assertEqual(list(session.scalars(select(MessageInvoice.invoice_id))), [rows[1].id])
+            self.assertEqual(session.scalar(select(func.count(PaymentClaim.id))), 1)
+            self.assertIsNone(session.scalar(select(PaymentPromise)))
+            self.assertIsNotNone(session.scalar(select(ActivityLog).where(ActivityLog.event_type == "AMBIGUOUS_REPLY")))
+            self.assertEqual(session.scalar(select(ReplyAnalysis)).result["statements"], result["statements"])
+
+    def test_unverified_or_conflicting_invoices_never_reach_classifier(self):
+        from app.email.inbound.matching import _safe_match
+        import_invoices(FIXTURE, self.engine)
+        config = {"INBOUND_DOMAIN": "incoming.site",
+                  "TEST_INBOX_MAP": '{"Sharma Traders":"demo@controlled.site","Kaveri Steel Works":"demo@controlled.site"}'}
+        with patch.dict(os.environ, config), Session(self.engine) as session, session.begin():
+            for row in session.scalars(select(Invoice)):
+                row.status = InvoiceStatus.CHASING
+                row.reply_token = row.invoice_no.lower()
+            for token, body in [
+                ("inv-101", "Already paid INV-999"), ("inv-101", "Paid INV-101 and INV-103"),
+                ("inv-101", "Paid inv103"), ("missing", "Paid INV-101"),
+            ]:
+                match, reason = _safe_match(session, "demo@controlled.site",
+                    [f"invoice-{token}@incoming.site"], {}, "", body)
+                self.assertIsNone(match)
+                self.assertTrue(reason)

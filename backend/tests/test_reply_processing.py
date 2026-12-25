@@ -29,6 +29,15 @@ def _result(invoice_no: str, *intents: str) -> dict:
     }
 
 
+def _provider_claim():
+    return {
+        "statements": [{"reference_type": "original", "invoice_numbers": ["INV-121"],
+                        "intent": "payment_claim", "evidence": "Paid yesterday.",
+                        "promises": [], "dispute_reason": None}],
+        "claimed_amount": None, "payment_reference": None,
+    }
+
+
 class ClassifierTests(unittest.TestCase):
     @patch("app.ai.classifier._provider_request")
     def test_clear_tomorrow_promise_uses_local_receipt_date(self, provider) -> None:
@@ -72,11 +81,14 @@ class ClassifierTests(unittest.TestCase):
         )
 
     def test_ollama_requests_a_schema_without_requiring_cloud_credentials(self) -> None:
-        result = _result("INV-121", "payment_claim")
+        result = _provider_claim()
         response = {"done": True, "done_reason": "stop", "message": {"content": json.dumps(result)}}
         with patch.dict(os.environ, {}, clear=True), patch("app.ai.classifier.build_opener") as opener:
             opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
-            self.assertEqual(self.classify(), ("ollama:qwen2.5:7b", result))
+            model, analysis = self.classify()
+            self.assertEqual(model, "ollama:qwen2.5:7b")
+            self.assertEqual(analysis["statements"], result["statements"])
+            self.assertEqual(analysis["invoices"][0]["invoice_no"], "INV-121")
             request = opener.return_value.open.call_args.args[0]
             payload = json.loads(request.data)
             self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/chat")
@@ -85,7 +97,7 @@ class ClassifierTests(unittest.TestCase):
             self.assertEqual(payload["format"]["type"], "object")
 
     def test_gemini_uses_native_api_and_ignores_thought_parts(self) -> None:
-        result = _result("INV-121", "payment_claim")
+        result = _provider_claim()
         response = {"candidates": [{"finishReason": "STOP", "content": {"parts": [
             {"thought": True, "text": "ignored"}, {"text": json.dumps(result)},
         ]}}]}
@@ -94,7 +106,10 @@ class ClassifierTests(unittest.TestCase):
             patch("app.ai.classifier.build_opener") as opener,
         ):
             opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
-            self.assertEqual(self.classify(), ("gemini:gemini-3.1-flash-lite", result))
+            model, analysis = self.classify()
+            self.assertEqual(model, "gemini:gemini-3.1-flash-lite")
+            self.assertEqual(analysis["statements"], result["statements"])
+            self.assertEqual(analysis["invoices"][0]["invoice_no"], "INV-121")
             request = opener.return_value.open.call_args.args[0]
             self.assertTrue(request.full_url.endswith("/gemini-3.1-flash-lite:generateContent"))
             self.assertEqual(request.get_header("X-goog-api-key"), "test-key")

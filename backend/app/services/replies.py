@@ -4,7 +4,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Dispute, EmailMessage, Invoice, PaymentClaim
+from app.models import Dispute, EmailMessage, Invoice, InvoiceStatus, PaymentClaim
 from app.services.lifecycle import (
     TERMINAL,
     audit,
@@ -27,7 +27,7 @@ def apply_reply(session: Session, message: EmailMessage, analysis: dict) -> None
     ).order_by(Invoice.id).with_for_update()))
     if len(invoices) != len(invoice_numbers):
         return
-    active = {invoice.invoice_no for invoice in invoices if invoice.status not in TERMINAL}
+    active = {invoice.invoice_no for invoice in invoices if invoice.status not in TERMINAL and invoice.status != InvoiceStatus.READY}
     pay_targets = {
         entry["invoice_no"] for entry in entries
         if entry["intent"] == "payment_claim" and entry["invoice_no"] in active
@@ -40,7 +40,7 @@ def apply_reply(session: Session, message: EmailMessage, analysis: dict) -> None
         ))
     for invoice in invoices:
         if invoice.invoice_no not in active:
-            audit(session, invoice, "REPLY_LOGGED", "Invoice was already settled or closed", message)
+            audit(session, invoice, "REPLY_LOGGED", "Invoice is no longer eligible for chasing", message)
             continue
         relevant = [entry for entry in entries if entry["invoice_no"] == invoice.invoice_no]
         promises = [part for entry in relevant if entry["intent"] == "promise_to_pay"

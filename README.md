@@ -22,6 +22,10 @@ Start at [main.py](backend/app/main.py) for HTTP routes or [scheduler.py](backen
 
 For a payment claim, trace `email/inbound/processing.py` through `services/replies.py`, then follow the reviewer decision from `api/reviews.py` to `services/reviews.py` and `services/payments.py`.
 
+### How replies select invoices
+
+The sender mapping and reply token or email thread establish the customer and original invoice. The classifier sees that customer's active invoices, plus directly referenced historical invoices as read-only context. It returns an intent, reference type, invoice numbers and quoted evidence for each statement. Python checks the evidence and targets before linking conversations or changing invoice state. For example, “Paid this one, will pay one of the others tomorrow” creates a payment review for the original invoice and logs the unclear promise in Activity. Other invoice schedules continue unchanged.
+
 ## Run locally
 
 Use Docker Desktop or another running Docker engine with Docker Compose. From the workspace root, start the services and load the supplied invoice data.

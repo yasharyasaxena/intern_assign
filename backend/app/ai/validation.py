@@ -24,6 +24,37 @@ def _text(value: object, limit: int) -> str | None:
     return value.strip() or None
 
 
+def validate_details(intent: str, entry: dict) -> dict:
+    promises = entry.get("promises")
+    if not isinstance(promises, list) or len(promises) > 12:
+        raise ClassificationError("Invalid payment promises")
+    cleaned_promises = []
+    if intent == "promise_to_pay":
+        for promise in promises:
+            if not isinstance(promise, dict):
+                raise ClassificationError("Invalid payment promise")
+            due = promise.get("date")
+            if due is not None:
+                try:
+                    if (
+                        not isinstance(due, str)
+                        or date.fromisoformat(due).isoformat() != due
+                    ):
+                        raise ValueError()
+                except ValueError:
+                    due = None
+            cleaned_promises.append(
+                {
+                    "amount": _amount(promise.get("amount"), remaining=True),
+                    "date": due,
+                }
+            )
+    return {
+        "promises": cleaned_promises,
+        "dispute_reason": _text(entry.get("dispute_reason"), 3000),
+    }
+
+
 def validate_analysis(result: dict, candidates: set[str]) -> dict:
     if not isinstance(result, dict):
         raise ClassificationError("Invalid reply classification")
@@ -48,38 +79,7 @@ def validate_analysis(result: dict, candidates: set[str]) -> dict:
         if (invoice_no, intent) in seen:
             raise ClassificationError("Duplicate invoice classification")
         seen.add((invoice_no, intent))
-        promises = entry.get("promises")
-        if not isinstance(promises, list) or len(promises) > 12:
-            raise ClassificationError("Invalid payment promises")
-        cleaned_promises = []
-        if intent == "promise_to_pay":
-            for promise in promises:
-                if not isinstance(promise, dict):
-                    raise ClassificationError("Invalid payment promise")
-                due = promise.get("date")
-                if due is not None:
-                    try:
-                        if (
-                            not isinstance(due, str)
-                            or date.fromisoformat(due).isoformat() != due
-                        ):
-                            raise ValueError()
-                    except ValueError:
-                        due = None
-                cleaned_promises.append(
-                    {
-                        "amount": _amount(promise.get("amount"), remaining=True),
-                        "date": due,
-                    }
-                )
-        clean.append(
-            {
-                "invoice_no": invoice_no,
-                "intent": intent,
-                "promises": cleaned_promises,
-                "dispute_reason": _text(entry.get("dispute_reason"), 3000),
-            }
-        )
+        clean.append({"invoice_no": invoice_no, "intent": intent, **validate_details(intent, entry)})
     return {
         "invoices": clean,
         "claimed_amount": _amount(result.get("claimed_amount")),

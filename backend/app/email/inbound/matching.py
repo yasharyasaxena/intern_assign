@@ -1,4 +1,5 @@
 import os
+from dataclasses import dataclass
 import re
 from email.utils import parseaddr
 from html.parser import HTMLParser
@@ -6,11 +7,10 @@ from html.parser import HTMLParser
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.ai.references import mentions
 from app.models import Customer, EmailMessage, Invoice, InvoiceStatus, MessageInvoice
 
 
-INVOICE_NO = re.compile(r"\bINV-\d+\b", re.IGNORECASE)
-GROUP = re.compile(r"\ball\s+(?:(two|three|2|3)|(?:open\s+)?invoices)\b", re.IGNORECASE)
 QUOTED = re.compile(
     r"^\s*(?:On .+ wrote:|[- ]*Original Message[- ]*|From:.+|--\s*)$", re.IGNORECASE
 )
@@ -77,6 +77,28 @@ def _headers(email: dict) -> dict[str, str]:
     }
 
 
+@dataclass
+class Match:
+    customer_id: int
+    original: str | None
+    candidates: list[Invoice]
+    automatic: bool = False
+    thread: tuple[str, ...] = ()
+
+    def classifier_context(self) -> dict:
+        return {
+            "original_invoice": self.original,
+            "thread_invoices": self.thread,
+            "invoices": [{
+                "invoice_no": row.invoice_no,
+                "status": row.status.value,
+                "invoice_date": row.invoice_date.isoformat(),
+                "due_date": row.due_date.isoformat(),
+                "outstanding": str(row.amount_inr - row.paid_amount_inr),
+            } for row in self.candidates],
+        }
+
+
 def _safe_match(
     session: Session,
     sender: str,
@@ -84,23 +106,24 @@ def _safe_match(
     headers: dict[str, str],
     subject: str,
     body: str,
-) -> tuple[list[Invoice], str]:
+    *, inboxes: dict[str, str] | None = None, inbound_domain: str | None = None,
+) -> tuple[Match | None, str]:
     from app.core.config import get_inbox_map
 
-    address_map = get_inbox_map()
+    address_map = get_inbox_map() if inboxes is None else inboxes
     expected_customers = {
         name for name, address in address_map.items() if sender == _address(address)
     }
     if not expected_customers or not sender:
-        return [], "Sender does not match a configured customer inbox"
-    domain = os.getenv("INBOUND_DOMAIN", "").strip().lower()
+        return None, "Sender does not match a configured customer inbox"
+    domain = (inbound_domain or os.getenv("INBOUND_DOMAIN", "")).strip().lower()
     local_parts = [
         recipient.partition("@")[0]
         for recipient in recipients
         if domain and recipient.partition("@")[2] == domain
     ]
     if not local_parts:
-        return [], "Message did not target the configured inbound domain"
+        return None, "Message did not target the configured inbound domain"
     tokens = {
         part.removeprefix("invoice-")
         for part in local_parts
@@ -109,6 +132,8 @@ def _safe_match(
     token_matches = list(
         session.scalars(select(Invoice).where(Invoice.reply_token.in_(tokens)))
     )
+    if tokens != {row.reply_token for row in token_matches}:
+        return None, "Unknown reply token"
     references = set(THREAD_ID.findall(headers.get("in-reply-to", "")))
     references.update(THREAD_ID.findall(headers.get("references", "")))
     related_invoices = {invoice.id: invoice for invoice in token_matches}
@@ -123,51 +148,46 @@ def _safe_match(
             )
         ):
             related_invoices[invoice.id] = invoice
-    body_numbers = {number.upper() for number in INVOICE_NO.findall(body)}
-    explicit = body_numbers or (
-        {number.upper() for number in INVOICE_NO.findall(subject)}
-        if not related_invoices
-        else set()
-    )
+    if len(related_invoices) > 1:
+        return None, "Conflicting thread or token references"
+    subject_ids = mentions(subject) if not related_invoices else set()
+    explicit = mentions(body) | subject_ids
     mentioned = list(
         session.scalars(select(Invoice).where(Invoice.invoice_no.in_(explicit)))
     )
     if len(mentioned) != len(explicit):
-        return [], "Reply includes an unknown invoice number"
+        return None, "Reply includes an unknown invoice number"
     owners = {
         invoice.customer_id for invoice in (*related_invoices.values(), *mentioned)
     }
     if len(owners) > 1:
-        return [], "Reply references invoices from different customers"
+        return None, "Reply references invoices from different customers"
     customer_query = select(Customer).where(Customer.name.in_(expected_customers))
     if owners:
         customer_query = customer_query.where(Customer.id.in_(owners))
     customers = list(session.scalars(customer_query))
     if len(customers) != 1:
-        return [], "Customer could not be identified safely"
-    targets = mentioned or list(related_invoices.values())
-    eligible = list(
-        session.scalars(
-            select(Invoice)
-            .where(
-                Invoice.customer_id == customers[0].id,
-                Invoice.status.not_in(
-                    [InvoiceStatus.READY, InvoiceStatus.PAID, InvoiceStatus.CLOSED]
-                ),
-            )
-            .order_by(Invoice.invoice_no)
-        )
+        return None, "Customer could not be identified safely"
+    original = next(iter(related_invoices.values()), None)
+    original_no = original.invoice_no if original else (
+        next(iter(subject_ids)) if len(subject_ids) == 1 else None
     )
-    group_mention = None if explicit else GROUP.search(body[:1000])
-    if group_mention:
-        group_count = {"2": 2, "3": 3, "two": 2, "three": 3}.get(
-            (group_mention.group(1) or "").lower()
-        )
-        if group_count is not None and len(eligible) != group_count:
-            return [], "Reply group size does not match the customer's active invoices"
-        targets = eligible
-    if not targets:
-        targets = eligible if len(eligible) == 1 else []
-    if not targets:
-        return [], "Reply does not identify an invoice"
-    return sorted(targets, key=lambda invoice: invoice.id), ""
+    customer_id = customers[0].id
+    rows = session.scalars(select(Invoice).where(
+        Invoice.customer_id == customer_id
+    ).order_by(Invoice.id))
+    active, history = [], []
+    for row in rows:
+        if row.status not in (InvoiceStatus.READY, InvoiceStatus.PAID, InvoiceStatus.CLOSED):
+            active.append(row)
+        elif row.invoice_no in explicit or row.invoice_no == original_no:
+            history.append(row)
+    if not active:
+        return None, "No active invoice for this customer"
+    if not original_no and len(active) == 1 and not history:
+        original_no = active[0].invoice_no
+    automatic = headers.get("auto-submitted", "no").lower().split(";")[0].strip() != "no"
+    # A subject listing multiple verified invoices can establish group context
+    # only when no stronger token or outbound thread has identified an invoice.
+    thread = tuple(sorted(subject_ids)) if len(subject_ids) > 1 else ()
+    return Match(customer_id, original_no, active + history, automatic, thread), ""
