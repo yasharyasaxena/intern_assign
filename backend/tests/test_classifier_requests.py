@@ -19,7 +19,7 @@ def inputs(body="Will pay tomorrow."):
 
 class ClassifierRequestTests(unittest.TestCase):
     def test_oversized_reply_is_not_sent(self):
-        with patch.dict(os.environ, {}, clear=True), patch("app.ai.classifier.build_opener") as opener:
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True), patch("app.ai.classifier.build_opener") as opener:
             with self.assertRaisesRegex(ClassificationRequestError, "input budget"):
                 extract_reply(**inputs("x" * 25000 + " except INV-101"))
             opener.assert_not_called()
@@ -28,7 +28,7 @@ class ClassifierRequestTests(unittest.TestCase):
         response = {"done": True, "message": {"content": "{}"}, "prompt_eval_count": 26, "eval_count": 4}
         metrics = {}
         with (
-            patch.dict(os.environ, {"LLM_OLLAMA_TIMEOUT_SECONDS": "33"}, clear=True),
+            patch.dict(os.environ, {"LLM_PROVIDER": "ollama", "LLM_OLLAMA_TIMEOUT_SECONDS": "33"}, clear=True),
             patch("app.ai.classifier.build_opener") as opener,
         ):
             opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
@@ -42,7 +42,7 @@ class ClassifierRequestTests(unittest.TestCase):
         for code, retryable in [(429, True), (503, True), (403, False)]:
             with (
                 self.subTest(code=code),
-                patch.dict(os.environ, {}, clear=True),
+                patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True),
                 patch("app.ai.classifier.build_opener") as opener,
             ):
                 opener.return_value.open.side_effect = HTTPError(

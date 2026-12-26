@@ -180,7 +180,7 @@ def _apply(session: Session, message: EmailMessage, match: Match, analysis: dict
             ).on_conflict_do_nothing())
             session.add(ActivityLog(invoice_id=invoice.id, message_id=message.id,
                                     event_type="REPLY_RECEIVED",
-                                    reason="Received a reply from the mapped customer inbox"))
+                                    reason="Received a reply from the verified customer address"))
     session.flush()
     apply_reply(session, message, analysis)
 

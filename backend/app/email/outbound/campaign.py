@@ -41,9 +41,10 @@ def _remaining_capacity(session: Session, limit: int, now: datetime) -> int:
 
 
 def _validate_customers(customers: list[Customer], config: DeliveryConfig) -> None:
-    missing = sorted(customer.name for customer in customers if customer.name not in config.inboxes)
+    missing = sorted(c.name for c in customers if not config.recipient(c.name, c.contact_email))
     if missing:
-        raise ValueError("Missing controlled inbox mappings for " + ", ".join(missing) + ".")
+        reason = "Missing controlled inbox mappings" if config.inboxes else "Invalid or placeholder contact_email"
+        raise ValueError(reason + " for " + ", ".join(missing) + ".")
 
 
 def validate_configuration(session: Session | None = None) -> dict:
@@ -60,6 +61,7 @@ def validate_configuration(session: Session | None = None) -> dict:
     capacity = _remaining_capacity(session, config.daily_limit, datetime.now(UTC))
     return {
         "valid": True, "mode": "resend", "customer_count": len(customers),
+        "recipient_source": config.recipient_source,
         "ready_count": ready, "projected_emails": projected,
         "remaining_daily_capacity": capacity,
         "capacity_warning": (
@@ -86,7 +88,10 @@ def set_paused(session: Session, paused: bool) -> None:
         ))
 
 
-def _new_cycle(session: Session, invoice: Invoice, now: datetime, playbook: Playbook) -> None:
+def _new_cycle(
+    session: Session, invoice: Invoice, now: datetime, playbook: Playbook,
+    *, recipient_source: str = "test",
+) -> None:
     invoice.status = InvoiceStatus.CHASING
     invoice.chase_cycle += 1
     invoice.current_step = 0
@@ -95,7 +100,7 @@ def _new_cycle(session: Session, invoice: Invoice, now: datetime, playbook: Play
     invoice.reply_token = invoice.reply_token or uuid4().hex
     session.add(FollowupCycle(
         invoice_id=invoice.id, cycle_number=invoice.chase_cycle,
-        started_at=now, playbook_snapshot=playbook.snapshot(),
+        started_at=now, playbook_snapshot={**playbook.snapshot(), "recipient_source": recipient_source},
     ))
 
 
@@ -112,7 +117,7 @@ def start_campaign(session: Session, now: datetime) -> int:
     if invoices:
         settings.paused = False
     for invoice in invoices:
-        _new_cycle(session, invoice, now, config.playbook)
+        _new_cycle(session, invoice, now, config.playbook, recipient_source=config.recipient_source)
         session.add(ActivityLog(
             invoice_id=invoice.id, event_type="CHASING_STARTED",
             reason="Campaign started for the imported invoice.",
@@ -142,13 +147,13 @@ def resume_invoice(session: Session, invoice: Invoice, now: datetime) -> None:
     plan = Playbook.from_snapshot(snapshot) if snapshot else configured_playbook()
     if invoice.current_step >= len(plan.steps) or cycle.ended_at:
         cycle.ended_at = cycle.ended_at or now
-        _new_cycle(session, invoice, now, plan)
+        _new_cycle(session, invoice, now, plan, recipient_source=(snapshot or {}).get("recipient_source", "test"))
         return
     invoice.status = InvoiceStatus.CHASING
     invoice.next_action_at = now + timedelta(seconds=plan.gap_after(invoice.current_step))
     day_offset = plan.steps[invoice.current_step - 1].day if invoice.current_step else 0
     anchor = now - timedelta(seconds=day_offset * plan.day_seconds)
-    cycle.playbook_snapshot = {**plan.snapshot(), "schedule_origin": anchor.isoformat()}
+    cycle.playbook_snapshot = {**(snapshot or plan.snapshot()), "schedule_origin": anchor.isoformat()}
 
 
 def _paused(session: Session) -> bool:

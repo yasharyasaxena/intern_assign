@@ -48,7 +48,7 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 def _provider_request() -> tuple[str, str, str, dict[str, str], int]:
-    provider = os.getenv("LLM_PROVIDER", "ollama").strip().lower()
+    provider = (os.getenv("LLM_PROVIDER") or "gemini").strip().lower()
     if provider == "ollama":
         return ollama.request_config()
     if provider == "gemini":

@@ -63,7 +63,7 @@ class ClassifierTests(unittest.TestCase):
 
     def test_promise_wording_and_local_receipt_time_reach_provider(self):
         for reply, _ in self.promise_cases:
-            with self.subTest(reply=reply), patch.dict(os.environ, {}, clear=True), patch(
+            with self.subTest(reply=reply), patch.dict(os.environ, {"LLM_PROVIDER": "ollama"}, clear=True), patch(
                 "app.ai.classifier.build_opener"
             ) as opener:
                 opener.return_value.open.side_effect = TimeoutError
@@ -117,7 +117,7 @@ class ClassifierTests(unittest.TestCase):
             "message": {"content": json.dumps(_structured_claim(result))},
         }
         with (
-            patch.dict(os.environ, {"OLLAMA_MODEL": "qwen2.5:7b"}, clear=True),
+            patch.dict(os.environ, {"LLM_PROVIDER": "ollama", "OLLAMA_MODEL": "qwen2.5:7b"}, clear=True),
             patch("app.ai.classifier.build_opener") as opener,
         ):
             opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
@@ -131,6 +131,10 @@ class ClassifierTests(unittest.TestCase):
             self.assertFalse(payload["stream"])
             self.assertFalse(payload["think"])
             self.assertEqual(payload["format"]["type"], "object")
+
+    def test_gemini_is_the_default_provider(self) -> None:
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True):
+            self.assertEqual(classifier_identity(), "gemini:gemini-3.5-flash-lite")
 
     def test_gemini_uses_native_api_and_ignores_thought_parts(self) -> None:
         result = _provider_claim()

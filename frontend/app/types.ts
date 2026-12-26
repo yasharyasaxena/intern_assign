@@ -59,6 +59,7 @@ export interface AutomationStatus {
   configured: boolean;
   configurationError?: string | null;
   capacityWarning?: string | null;
+  recipientSource?: "csv" | "test" | null;
 }
 
 export type Decision =

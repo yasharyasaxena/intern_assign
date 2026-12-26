@@ -81,7 +81,7 @@ Keep credentials in the ignored `.env.smoke` file. Use a verified Resend sending
 
 Set `EMAIL_FROM`, `RESEND_API_KEY`, `INBOUND_DOMAIN`, and `RESEND_WEBHOOK_SECRET`. If the sending API key has sending-only access, supply a full-access key in `RESEND_RECEIVING_API_KEY` for retrieving replies. [Resend API key permissions](https://resend.com/docs/dashboard/api-keys/permissions)
 
-Give each customer an inbox you control. Replace the placeholders in this single-line setting with real inbox addresses:
+This demo uses a test override. Without a nonempty map, Resend sends directly to the CSV addresses. Give each customer an inbox you control and replace the placeholders below. Confirm **Automation** shows test delivery before starting.
 
 ```dotenv
 TEST_INBOX_MAP='{"Sharma Traders":"inbox-one@example.com","Kaveri Steel Works":"inbox-two@example.com","Patel Packaging":"inbox-three@example.com"}'

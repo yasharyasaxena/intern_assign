@@ -88,6 +88,25 @@ test("leaves live campaign startup disabled without credentials", async (context
   assert.deepEqual({ ready, chasing, configured }, { ready: expectedReady, chasing: 0, configured: false });
 });
 
+for (const [source, target] of [["csv", "customer addresses from the CSV"], ["test", "mapped test inboxes"]]) {
+  test(`confirms ${source} recipients before starting a campaign`, async (context) => {
+    const page = await browser.newPage({ baseURL });
+    context.after(() => page.close());
+    await page.route("**/api/v1/automation/status", route => route.fulfill({
+      json: { configured: true, ready: 2, chasing: 0, paused: false, recipientSource: source },
+    }));
+    await page.route("**/api/v1/automation/start", route => route.abort());
+    await page.goto("/");
+    await page.getByRole("button", { name: "Automation", exact: true }).click();
+    const dialog = page.waitForEvent("dialog");
+    const click = page.getByRole("button", { name: "Start chasing" }).click();
+    const prompt = await dialog;
+    await prompt.dismiss();
+    await click;
+    assert.equal(prompt.message(), `Queue 2 initial reminders to ${target}?`);
+  });
+}
+
 test("dismisses a failed reply through Automation", { skip: process.env.E2E_DISMISS_REPLY !== "1" }, async (context) => {
   const page = await openWorkspace(context);
   await page.getByRole("button", { name: "Automation", exact: true }).click();

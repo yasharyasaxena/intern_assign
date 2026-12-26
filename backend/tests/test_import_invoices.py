@@ -102,6 +102,47 @@ class PostgresImportTests(unittest.TestCase):
         self.config = Config(str(BACKEND / "alembic.ini"))
         command.upgrade(self.config, "head")
 
+    def test_csv_delivery_and_test_inboxes_are_isolated(self) -> None:
+        from app.core.config import delivery_config
+        from app.email.inbound.matching import _safe_match
+        from app.email.outbound.campaign import start_campaign
+        from app.email.outbound.jobs import _claim
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "contacts.csv"
+            path.write_text(
+                "customer,contact_name,contact_email,invoice_no,invoice_date,due_date,amount_inr\n"
+                "Atlas,Alice,Alice@controlled.site,INV-101,2026-01-01,2026-02-01,100\n"
+                "Star,Sam,sam@controlled.site,INV-102,2026-01-01,2026-02-01,200\n",
+                encoding="utf-8",
+            )
+            import_invoices(path, self.engine)
+        now = datetime.now(UTC)
+        with patch.dict(os.environ, {
+            "EMAIL_MODE": "resend", "EMAIL_FROM": "agent@controlled.site",
+            "RESEND_API_KEY": "unused", "INBOUND_DOMAIN": "in.controlled.site",
+            "PLAYBOOK_PATH": str(FIXTURE.with_name("playbook.json")), "TEST_INBOX_MAP": "",
+        }), Session(self.engine) as session, session.begin():
+            live = delivery_config()
+            with patch.dict(os.environ, {"TEST_INBOX_MAP": '{"Atlas":"test@controlled.site"}'}):
+                with self.assertRaisesRegex(ValueError, "Missing controlled inbox mappings for Star"):
+                    start_campaign(session, now)
+            self.assertEqual(start_campaign(session, now), 2)
+            invoice = session.scalar(select(Invoice).where(Invoice.invoice_no == "INV-101"))
+            to = [f"invoice-{invoice.reply_token}@in.controlled.site"]
+
+            def match(sender):
+                return _safe_match(session, sender, to, {}, "", "Thanks")[0]
+
+            self.assertEqual(match("alice@controlled.site").original, "INV-101")
+            self.assertIsNone(match("sam@controlled.site"))
+            with patch.dict(os.environ, {"TEST_INBOX_MAP": '{"Atlas":"test@controlled.site"}'}):
+                self.assertIsNone(match("alice@controlled.site"))
+                self.assertIsNone(match("test@controlled.site"))
+                self.assertIsNone(_claim(session, invoice.id, delivery_config(), now))
+            dispatch = _claim(session, invoice.id, live, invoice.next_action_at)
+            self.assertEqual(dispatch.payload["to"], ["Alice@controlled.site"])
+
     def test_import_is_idempotent_and_does_not_start_chasing(self) -> None:
         result = import_invoices(FIXTURE, self.engine)
         self.assertEqual((result.customers_created, result.invoices_created), (20, 43))

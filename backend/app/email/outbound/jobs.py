@@ -104,7 +104,7 @@ def _make_job(
     session: Session, invoice: Invoice, config: DeliveryConfig, plan: Playbook, now: datetime,
 ) -> OutboundJob | None:
     customer = session.get(Customer, invoice.customer_id)
-    recipient = config.inboxes.get(customer.name) if customer else None
+    recipient = config.recipient(customer.name, customer.contact_email) if customer else None
     if not recipient or not customer:
         return None
     invoice.reply_token = invoice.reply_token or uuid4().hex
@@ -175,6 +175,11 @@ def _claim(
     if invoice.current_step >= len(plan.steps):
         _escalate(session, invoice, cycle, now)
         return None
+    # Cycles created before CSV delivery was supported always used test inboxes.
+    if cycle.playbook_snapshot.get("recipient_source", "test") != config.recipient_source:
+        invoice.next_action_at = now + timedelta(minutes=5)
+        LOG.warning("Recipient settings changed for invoice %s. Restore the original delivery mode.", invoice.id)
+        return None
     if not _remaining_capacity(session, config.daily_limit, now):
         invoice.next_action_at = _midnight(now) + timedelta(days=1)
         return None
@@ -189,7 +194,7 @@ def _claim(
             invoice.next_action_at = None
             session.add(ActivityLog(
                 invoice_id=invoice.id, event_type="EMAIL_FAILED",
-                reason="No controlled inbox is configured for this customer.",
+                reason="No valid recipient is configured for this customer.",
             ))
             return None
     if job.status not in {"PENDING", "SENDING"}:
@@ -202,8 +207,9 @@ def _claim(
         invoice.next_action_at = job.claimed_at + LEASE
         return None
     customer = session.get(Customer, invoice.customer_id)
-    if not customer or job.payload.get("to") != [config.inboxes.get(customer.name)]:
-        _fail(session, invoice, job, "The queued recipient does not match the configured controlled inbox.")
+    recipient = config.recipient(customer.name, customer.contact_email) if customer else None
+    if not recipient or job.payload.get("to") != [recipient]:
+        _fail(session, invoice, job, "The queued recipient does not match the current recipient.")
         return None
     if job.attempts and (job.created_at <= now - RETRY_WINDOW or job.attempts >= MAX_ATTEMPTS):
         _fail(session, invoice, job, "Email delivery could not be confirmed within the safe retry window.")

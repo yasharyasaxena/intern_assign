@@ -270,11 +270,15 @@ export default function Workspace({
                     </dl>
                     <div className="detail-section">
                       {!automation.configured && <p className="muted">{automation.configurationError ?? "Email delivery is not configured."}</p>}
+                      {automation.recipientSource && <p className="muted">{automation.recipientSource === "test"
+                        ? "Test delivery to mapped inboxes only."
+                        : "Live delivery to customer email addresses from the CSV."}</p>}
                       {automation.capacityWarning && <p className="muted">{automation.capacityWarning}</p>}
                       <div className="decision-buttons">
                         {onAutomationAction && automation.ready > 0 && (
                           <button type="button" className="button primary" disabled={!automation.configured || Boolean(automationPending || automationError)} onClick={() => {
-                            if (window.confirm(`Queue ${automation.ready} initial reminders to the configured inboxes?`)) {
+                            const target = automation.recipientSource === "test" ? "mapped test inboxes" : "customer addresses from the CSV";
+                            if (window.confirm(`Queue ${automation.ready} initial reminders to ${target}?`)) {
                               void onAutomationAction("start");
                             }
                           }}>Start chasing</button>

@@ -4,11 +4,11 @@ import re
 from email.utils import parseaddr
 from html.parser import HTMLParser
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.ai.references import mentions
-from app.models import Customer, EmailMessage, Invoice, InvoiceStatus, MessageInvoice
+from app.models import Customer, EmailMessage, FollowupCycle, Invoice, InvoiceStatus, MessageInvoice
 
 
 QUOTED = re.compile(
@@ -115,14 +115,18 @@ def _safe_match(
     body: str,
     *, inboxes: dict[str, str] | None = None, inbound_domain: str | None = None,
 ) -> tuple[Match | None, str]:
-    from app.core.config import get_inbox_map
+    from app.core.config import get_inbox_map, valid_recipient
 
     address_map = get_inbox_map() if inboxes is None else inboxes
-    expected_customers = {
-        name for name, address in address_map.items() if sender == _address(address)
-    }
-    if not expected_customers or not sender:
-        return None, "Sender does not match a configured customer inbox"
+    if address_map:
+        names = [name for name, address in address_map.items() if sender == _address(address)]
+        if not names:
+            return None, "Sender does not match a configured customer inbox"
+        customer_query = select(Customer).where(Customer.name.in_(names))
+    else:
+        if not valid_recipient(sender):
+            return None, "Invalid customer sender address"
+        customer_query = select(Customer).where(func.lower(Customer.contact_email) == sender.lower())
     domain = (inbound_domain or os.getenv("INBOUND_DOMAIN", "")).strip().lower()
     local_parts = [
         recipient.partition("@")[0]
@@ -169,7 +173,6 @@ def _safe_match(
     }
     if len(owners) > 1:
         return None, "Reply references invoices from different customers"
-    customer_query = select(Customer).where(Customer.name.in_(expected_customers))
     if owners:
         customer_query = customer_query.where(Customer.id.in_(owners))
     customers = list(session.scalars(customer_query))
@@ -180,11 +183,20 @@ def _safe_match(
         next(iter(subject_ids)) if len(subject_ids) == 1 else None
     )
     customer_id = customers[0].id
-    rows = session.scalars(select(Invoice).where(
-        Invoice.customer_id == customer_id
-    ).order_by(Invoice.id))
+    rows = session.execute(
+        select(Invoice, FollowupCycle.id, FollowupCycle.playbook_snapshot["recipient_source"].astext)
+        .outerjoin(FollowupCycle, (FollowupCycle.invoice_id == Invoice.id)
+                   & (FollowupCycle.cycle_number == Invoice.chase_cycle))
+        .where(Invoice.customer_id == customer_id)
+        .order_by(Invoice.id)
+    )
+    source = "test" if address_map else "csv"
     active, history = [], []
-    for row in rows:
+    for row, cycle_id, cycle_source in rows:
+        if cycle_id is not None and (cycle_source or "test") != source:
+            if row.invoice_no in explicit or row.invoice_no == original_no:
+                return None, "Reply targets an invoice from a different delivery mode"
+            continue
         if row.status not in (InvoiceStatus.READY, InvoiceStatus.PAID, InvoiceStatus.CLOSED):
             active.append(row)
         elif row.invoice_no in explicit or row.invoice_no == original_no:

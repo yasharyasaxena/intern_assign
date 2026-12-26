@@ -22,26 +22,41 @@ class DeliveryConfig:
     requests_per_second: int
     playbook: Playbook
 
+    @property
+    def recipient_source(self) -> str:
+        return "test" if self.inboxes else "csv"
+
+    def recipient(self, name: str, contact_email: str) -> str | None:
+        if self.inboxes:
+            return self.inboxes.get(name)
+        return contact_email if valid_recipient(contact_email) else None
+
 
 def _address(value: str) -> re.Match[str] | None:
     return ADDRESS.fullmatch(value) if len(value) <= 254 else None
 
 
+def valid_recipient(value: str) -> bool:
+    match = _address(value)
+    if not match:
+        return False
+    domain = match[1].lower()
+    return domain not in {"example.com", "example.net", "example.org"} and not domain.endswith(
+        (".example", ".invalid", ".test", ".localhost")
+    )
+
+
 def get_inbox_map() -> dict[str, str]:
     try:
-        inboxes = json.loads(os.environ.get("TEST_INBOX_MAP", "{}"))
+        inboxes = json.loads(os.environ.get("TEST_INBOX_MAP", "").strip() or "{}")
     except ValueError as error:
         raise ValueError("TEST_INBOX_MAP must contain a JSON object.") from error
     if not isinstance(inboxes, dict):
         raise ValueError("TEST_INBOX_MAP must contain a JSON object.")
     for name, value in inboxes.items():
-        match = _address(value) if isinstance(value, str) else None
-        if not name.strip() or not match:
+        if not name.strip() or not isinstance(value, str):
             raise ValueError("Every inbox mapping needs a customer name and email address.")
-        domain = match[1].lower()
-        if domain in {"example.com", "example.net", "example.org"} or domain.endswith(
-            (".example", ".invalid", ".test", ".localhost")
-        ):
+        if not valid_recipient(value):
             raise ValueError("Inbox mappings must use controlled, routable addresses.")
     return inboxes
 

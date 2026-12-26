@@ -2,6 +2,7 @@ import io
 import json
 import os
 import unittest
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -159,9 +160,17 @@ class SchedulingTests(unittest.TestCase):
             session.add(invoice)
             session.flush()
             invoice_id = invoice.id
+            live = replace(config, inboxes={})
+            with patch("app.email.outbound.campaign.delivery_config", return_value=live):
+                with self.assertRaisesRegex(ValueError, "placeholder contact_email"):
+                    start_campaign(session, now)
+            customer.contact_email = "customer@controlled.site"
             with patch("app.email.outbound.campaign.delivery_config", return_value=config):
                 self.assertEqual(start_campaign(session, now), 1)
                 self.assertEqual(start_campaign(session, now), 0)
+            self.assertIsNone(_claim(session, invoice_id, live, now))
+            self.assertGreater(invoice.next_action_at, now)
+            invoice.next_action_at = now
 
         with Session(engine) as session, session.begin():
             invoice = session.get(Invoice, invoice_id)
@@ -180,6 +189,7 @@ class SchedulingTests(unittest.TestCase):
         with Session(engine) as session, session.begin():
             dispatch = _claim(session, invoice_id, config, first_time)
             self.assertIsNotNone(dispatch)
+            self.assertEqual(dispatch.payload["to"], ["test@controlled.site"])
             self.assertIsNone(_claim(session, invoice_id, config, first_time))
             set_paused(session, True)
             self.assertFalse(_eligible(session, dispatch, config, first_time))

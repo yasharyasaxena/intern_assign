@@ -37,6 +37,7 @@ def automation_status():
             "chasing": counts.get(InvoiceStatus.CHASING, 0),
             "configured": error is None, "configurationError": error,
             "capacityWarning": config.get("capacity_warning"),
+            "recipientSource": config.get("recipient_source"),
             "classifier": classifier,
         }
 
