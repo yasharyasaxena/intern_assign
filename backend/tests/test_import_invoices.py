@@ -408,7 +408,12 @@ class PostgresImportTests(unittest.TestCase):
              "invoice_numbers": [], "promises": [{"amount": None, "date": "2027-01-02"}],
              "dispute_reason": None},
         ], "claimed_amount": None, "payment_reference": None}
-        response = {"done": True, "message": {"content": json.dumps(result)}}
+        raw = {**result, "statements": [
+            {**part, "scope": scope, "expected_count": None, "excluded_invoice_numbers": [],
+             "reference_value": None, "selector_evidence": None}
+            for part, scope in zip(result["statements"], ("explicit", "unresolved"), strict=True)
+        ]}
+        response = {"done": True, "message": {"content": json.dumps(raw)}}
         with (
             patch.dict(os.environ, config),
             patch("app.email.inbound.processing._retrieve", return_value=email) as retrieve,

@@ -1,6 +1,5 @@
 import unittest
 
-from app.ai.classifier import classify_reply
 from app.ai.references import mentions, resolve_statements
 from app.ai.schemas import ClassificationError
 
@@ -28,7 +27,94 @@ def pairs(result):
     return {(x["invoice_no"], x["intent"]) for x in result["invoices"]}
 
 
+def structured(quote, kind, scope, targets, *, selector=None, count=None,
+               excluded=(), value=None, intent="promise_to_pay"):
+    return {
+        **statement(quote, kind, targets, intent), "scope": scope,
+        "expected_count": count, "excluded_invoice_numbers": list(excluded),
+        "selector_evidence": selector, "reference_value": value,
+    }
+
+
 class ReferenceTests(unittest.TestCase):
+    def test_structured_invoice_count_is_distinct_from_payment_duration(self):
+        body = "Will pay all invoices in three days"
+        group = structured(body, "group", "all_active", [A, B], selector="all invoices")
+        self.assertEqual(pairs(resolve(body, group, rows=ROWS[:2])),
+                         {(A, "promise_to_pay"), (B, "promise_to_pay")})
+        body = "Will pay all four invoices tomorrow"
+        group = structured(body, "group", "all_active", [A, B, C],
+                           selector="all four invoices", count=4)
+        self.assertFalse(pairs(resolve(body, group)))
+
+    def test_structured_group_cannot_omit_an_exclusion(self):
+        body = "Will pay all invoices except INV-103. Thanks."
+        partial = structured("Will pay all invoices", "group", "all_active",
+                             [A, B, C], selector="all invoices")
+        courtesy = structured("Thanks.", "original", "original", [A], intent="other")
+        result = resolve(body, partial, courtesy)
+        self.assertFalse(result["statements"][0]["invoice_numbers"])
+        full = structured("Will pay all invoices except INV-103.", "group", "all_active",
+                          [A, B], selector="all invoices except INV-103", excluded=[C])
+        self.assertEqual(pairs(resolve(body, full, courtesy)),
+                         {(A, "promise_to_pay"), (B, "promise_to_pay")})
+
+    def test_structured_selectors_cannot_invent_group_or_expand_singular_other(self):
+        body = "Will pay tomorrow."
+        fabricated = structured(body, "group", "all_active", [A, B, C], selector=body, count=3)
+        self.assertFalse(pairs(resolve(body, fabricated)))
+        body = "Will pay the other invoice tomorrow."
+        expanded = structured(body, "relative", "other_active", [B, C],
+                              selector="the other invoice")
+        self.assertFalse(pairs(resolve(body, expanded)))
+
+    def test_structured_other_active_can_describe_both_verified_invoices(self):
+        body = "Will clear this along with the other one."
+        part = structured(body, "group", "other_active", [A, B],
+                          selector="this along with the other one", count=2)
+        self.assertEqual(pairs(resolve(body, part, rows=ROWS[:2])),
+                         {(A, "promise_to_pay"), (B, "promise_to_pay")})
+        self.assertFalse(pairs(resolve(body, part)))
+
+    def test_other_statement_attribution_allows_unquoted_unrelated_negation(self):
+        quote = "Please send this to our new AP address."
+        part = structured(quote, "original", "original", [A], intent="other")
+        self.assertEqual(pairs(resolve(quote + " The old one is not monitored.", part)),
+                         {(A, "other")})
+        self.assertFalse(pairs(resolve(quote + " We are discussing INV-102.", part)))
+
+    def test_structured_corrected_id_requires_supported_exclusion(self):
+        body = "Not INV-101, I meant INV-102"
+        intended = structured(body, "explicit", "explicit", [B], excluded=[A])
+        incorrect = structured(body, "explicit", "explicit", [A], excluded=[B])
+        self.assertEqual(pairs(resolve(body, intended)), {(B, "promise_to_pay")})
+        self.assertFalse(pairs(resolve(body, incorrect)))
+
+    def test_structured_amount_selector_requires_unique_match_and_quoted_amount(self):
+        body = "The INR 30,000 invoice has already been paid."
+        claim = structured(body, "relative", "outstanding_amount", [B], value="30000",
+                           selector="INR 30,000 invoice", intent="payment_claim")
+        self.assertEqual(pairs(resolve(body, claim)), {(B, "payment_claim")})
+        self.assertFalse(pairs(resolve(body, {**claim, "reference_value": "20000", "invoice_numbers": [C]})))
+        self.assertFalse(pairs(resolve(body, claim, rows=[*ROWS[:2], {**ROWS[2], "outstanding": "30000"}])))
+
+    def test_structured_previous_statement_needs_adjacent_verified_reference(self):
+        claim = structured("Paid INV-102", "explicit", "explicit", [B], intent="payment_claim")
+        balance = structured("Remaining next month.", "relative", "previous", [B], selector="Remaining")
+        result = resolve("Paid INV-102. Remaining next month.", claim, balance)
+        self.assertEqual(pairs(result), {(B, "payment_claim"), (B, "promise_to_pay")})
+        repeated = structured("Remaining next month.", "explicit", "explicit", [B], count=1)
+        result = resolve("Paid INV-102. Remaining next month.", claim, repeated)
+        self.assertEqual(pairs(result), {(B, "payment_claim"), (B, "promise_to_pay")})
+        result = resolve("Paid INV-102. Regarding the other account. Remaining next month.", claim, balance)
+        self.assertEqual(pairs(result), {(B, "payment_claim")})
+
+    def test_production_rejects_legacy_output(self):
+        body = "Will pay tomorrow."
+        with self.assertRaisesRegex(ClassificationError, "structured invoice reference"):
+            resolve_statements({"statements": [statement(body, "original", [A])]},
+                               body, ROWS, A, require_structured=True)
+
     def test_informal_formats(self):
         for ids in ("INV101 and INV102", "INV 101 and INV 102", "Invoice #101 and #102",
                     "101 & 102", "INV-101 and 102", "both 101 and 102"):
@@ -41,9 +127,7 @@ class ReferenceTests(unittest.TestCase):
 
     def test_ordinary_reply_never_expands(self):
         body = "Will pay tomorrow."
-        model, result = classify_reply(body=body, subject="", received_local="2026-12-25T15:00:00+05:30",
-                                       invoices=ROWS, original_invoice=B)
-        self.assertTrue(model.startswith("rule:"))
+        result = resolve(body, statement(body, "original", [B]), original=B)
         self.assertEqual(pairs(result), {(B, "promise_to_pay")})
         self.assertEqual(result["invoices"][0]["promises"][0]["date"], "2026-12-26")
         self.assertEqual(pairs(resolve(body, statement(body, "original", [A, B]))), {(A, "promise_to_pay")})

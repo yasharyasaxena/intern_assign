@@ -7,15 +7,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from app.cli.evaluate_replies import FIXTURE_DIR, REFERENCE_TIME, completed_cases, grade, load_cases, main
+from app.cli.evaluate_replies import (
+    FIXTURE_DIR, REFERENCE_TIME, completed_cases, evaluation_fingerprint, grade, load_cases, main,
+)
 
 
 class ResumeTests(unittest.TestCase):
     def test_resume_reuses_completed_cases_and_paces_remaining_requests(self):
         model = "gemini:fixture"
-        saved = {"id": 1, "intents_match": True, "targets_match": True}
+        fixtures = FIXTURE_DIR if FIXTURE_DIR.is_dir() else Path("/data")
+        saved = {"id": 1, "intents_match": True, "targets_match": True, "invoice_intents_match": True}
         report = {
-            "model": model, "context": "customer-v1",
+            "model": model, "context": "customer-v2",
+            "fingerprint": evaluation_fingerprint(fixtures / "sample_replies.md", fixtures / "invoices.csv"),
             "receipt_time": REFERENCE_TIME,
             "cases": [saved, {"id": 3, "error": "HTTP 429"}],
         }
@@ -30,7 +34,6 @@ class ResumeTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             saved_report = Path(directory) / "run.json"
             saved_report.write_text(json.dumps(report), encoding="utf-8")
-            fixtures = FIXTURE_DIR if FIXTURE_DIR.is_dir() else Path("/data")
             argv = [
                 "evaluate_replies", "--live", "--resume", str(saved_report),
                 "--case", "1", "--case", "3", "--case", "4", "--interval", "15",
@@ -62,7 +65,17 @@ class ResumeTests(unittest.TestCase):
                 "model": "ollama:fixture", "receipt_time": REFERENCE_TIME, "cases": [],
             }), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "same model"):
-                completed_cases(report, "gemini:fixture")
+                completed_cases(report, "gemini:fixture", "fingerprint")
+
+    def test_resume_refuses_results_with_different_fixtures_or_prompt(self):
+        with TemporaryDirectory() as directory:
+            report = Path(directory) / "run.json"
+            report.write_text(json.dumps({
+                "model": "gemini:fixture", "context": "customer-v2", "receipt_time": REFERENCE_TIME,
+                "fingerprint": "old-fingerprint", "cases": [],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "different fixtures, prompt or schema"):
+                completed_cases(report, "gemini:fixture", "new-fingerprint")
 
     def test_customer_wide_candidates_do_not_leak_expected_targets(self):
         folder = FIXTURE_DIR if FIXTURE_DIR.is_dir() else Path("/data")

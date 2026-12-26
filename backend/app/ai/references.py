@@ -3,9 +3,10 @@
 import calendar
 import re
 import unicodedata
-from decimal import Decimal
+from datetime import date
+from decimal import Decimal, InvalidOperation
 
-from app.ai.schemas import ClassificationError, INTENTS
+from app.ai.schemas import ClassificationError, INTENTS, SCOPES, SELECTOR_FIELDS
 from app.ai.validation import validate_analysis, validate_details
 
 
@@ -97,6 +98,215 @@ CONTINUATION = re.compile(
     r"^(?:(?:and|then)\s+)?(?:the\s+)?(?:balance|rest|remaining(?!\s+(?:invoices?|bills?))|remainder)\b", re.I
 )
 
+REFERENCE_TYPES = {
+    "original": {"original"},
+    "explicit": {"explicit"},
+    "thread": {"group"},
+    "all_active": {"group", "relative"},
+    "other_active": {"relative", "group"},
+    "oldest": {"relative"},
+    "invoice_month": {"relative"},
+    "outstanding_amount": {"relative"},
+    "previous": {"original", "explicit", "group", "relative"},
+    "unresolved": {"ambiguous"},
+}
+QUALIFIER = re.compile(
+    r"\b(?:except|excluding|other than|apart from|unless|if|provided that|"
+    r"rather than|instead|not|only|subject to|depending on|as long as)\b", re.I,
+)
+NEGATED_ID = re.compile(r"\bnot\s+(?=(?:inv|#|\d))", re.I)
+NUMERIC_COUNT = re.compile(r"\b(\d{1,2})[ \t]+(?:invoices|bills)\b", re.I)
+BALANCE_REFERENCE = re.compile(r"\b(?:balance|rest|remaining|remainder|instal+ments?)\b", re.I)
+OTHER_REFERENCE = re.compile(r"\b(?:other|others|remaining)\b", re.I)
+SINGULAR_OTHER = re.compile(r"\bother\s+(?:one|invoice|bill)\b", re.I)
+COMBINED_REFERENCE = re.compile(
+    r"\bthis(?:\s+(?:one|invoice|bill))?\s+(?:along with|and|plus)\s+the\s+other\s+(?:one|invoice|bill)\b",
+    re.I,
+)
+
+
+def _structured_scope(statement, quote, original, rows, thread, previous):
+    """Verify one structured selector against the trusted invoice snapshot."""
+    selector = statement.get("scope")
+    count = statement.get("expected_count")
+    excluded = statement.get("excluded_invoice_numbers")
+    value = statement.get("reference_value")
+    evidence = _restore_symbols(statement.get("selector_evidence"), quote)
+    kind = statement["reference_type"]
+    if (not SELECTOR_FIELDS <= statement.keys()
+            or not isinstance(selector, str) or selector not in SCOPES
+            or kind not in REFERENCE_TYPES[selector]
+            or count is not None and (type(count) is not int or count <= 0)
+            or not isinstance(excluded, list)
+            or any(not isinstance(n, str) or n not in rows for n in excluded)
+            or len(set(excluded)) != len(excluded)
+            or value is not None and not isinstance(value, str)
+            or evidence is not None and (not isinstance(evidence, str) or not evidence.strip())):
+        raise ClassificationError("Invalid structured invoice reference")
+    if selector == "unresolved" or UNCERTAIN.search(quote):
+        return set()
+    if evidence is not None and evidence not in quote:
+        return set()
+    named = _numbers(quote, rows)
+    if (selector in {"explicit", "original", "thread", "all_active"}
+            and previous and set(statement["invoice_numbers"]) == set(previous)
+            and not named and not excluded and value is None and CONTINUATION.match(quote)):
+        # A model can repeat the previous label on an adjacent balance clause.
+        selector, evidence = "previous", quote
+    if evidence is None and selector in {
+        "all_active", "other_active", "oldest", "invoice_month", "outstanding_amount", "previous",
+    }:
+        return set()
+    if value is not None and selector not in {"invoice_month", "outstanding_amount"}:
+        return set()
+
+    active = {n for n, row in rows.items() if row.get("status") not in {"READY", "PAID", "CLOSED"}}
+    exclusions = set(excluded)
+    exclusion = EXCEPT.search(quote)
+    negation = NEGATED_ID.search(quote)
+    if exclusions:
+        if exclusion:
+            named_exclusions = _numbers(quote[exclusion.end():], rows)
+        elif negation:
+            negative_clause = re.split(
+                r"\b(?:meant|mean|instead)\b", quote[negation.end():], maxsplit=1, flags=re.I,
+            )
+            named_exclusions = _numbers(negative_clause[0], rows) if len(negative_clause) == 2 else set()
+        else:
+            named_exclusions = set()
+        if exclusions != named_exclusions:
+            return set()
+    elif exclusion or negation:
+        return set()
+    if named - set(rows):
+        return set()
+
+    combined = (
+        evidence is not None and count == 2 and len(active) == 2 and original in active
+        and COMBINED_REFERENCE.search(evidence)
+    )
+    if selector == "other_active" and combined:
+        selector = "all_active"
+    if selector == "original":
+        if named - {original} or GROUP.search(quote) or OTHERS.search(quote):
+            return set()
+        targets = {original}
+    elif selector == "explicit":
+        if NUMBER.fullmatch(quote) or BARE.fullmatch(quote):
+            return set()
+        targets = named
+    elif selector == "thread":
+        targets = set(thread)
+    elif selector == "all_active":
+        if not GROUP.search(evidence) and not combined:
+            return set()
+        targets = active
+    elif selector == "other_active":
+        if original not in active or not OTHER_REFERENCE.search(evidence):
+            return set()
+        targets = active - {original}
+        if SINGULAR_OTHER.search(evidence) and len(targets) != 1:
+            return set()
+    elif selector == "previous":
+        if (not previous or named or exclusions or OTHERS.search(quote)
+                or not BALANCE_REFERENCE.search(evidence)):
+            return set()
+        targets = set(previous)
+    else:
+        targets = _reference_value_targets(selector, active, rows, value, evidence)
+    targets -= exclusions
+    if not targets <= active or named - exclusions - targets:
+        return set()
+    if set(statement["invoice_numbers"]) != targets:
+        return set()
+    numeric_counts = {int(match[1]) for match in NUMERIC_COUNT.finditer(evidence or "")}
+    if (count is not None and len(targets) != count
+            or numeric_counts and numeric_counts != {len(targets)}):
+        return set()
+    return targets
+
+
+def _reference_value_targets(selector, active, rows, value, evidence):
+    if selector == "outstanding_amount":
+        if value is None or not re.fullmatch(r"\d{1,12}(?:\.\d{1,2})?", value):
+            return set()
+        amount = Decimal(value)
+        quoted_values = re.findall(r"(?<!\w)\d[\d,]*(?:\.\d+)?", evidence)
+        if amount not in {Decimal(part.replace(",", "")) for part in quoted_values}:
+            return set()
+        try:
+            hits = {n for n in active if Decimal(rows[n]["outstanding"]) == amount}
+        except (KeyError, TypeError, InvalidOperation):
+            return set()
+        return hits if len(hits) == 1 else set()
+
+    try:
+        dates = {n: date.fromisoformat(rows[n]["invoice_date"]) for n in active}
+    except (KeyError, TypeError, ValueError):
+        return set()
+    if selector == "oldest":
+        earliest = min(dates.values(), default=None)
+        hits = {n for n in dates if dates[n] == earliest}
+        return hits if len(hits) == 1 else set()
+    if value is None or not re.fullmatch(r"(?:\d{4}-)?(?:0[1-9]|1[0-2])", value):
+        return set()
+    # Require the selected month to appear in the quote in either numeric or
+    # English calendar notation. Uncheckable selectors remain unresolved.
+    month = int(value[-2:])
+    month_names = (calendar.month_name[month], calendar.month_abbr[month])
+    if (not any(re.search(rf"\b{re.escape(name)}\b", evidence, re.I) for name in month_names)
+            and not re.search(rf"(?<!\d){re.escape(value)}(?!\d)", evidence)):
+        return set()
+    year = int(value[:4]) if len(value) == 7 else None
+    if year is not None and not re.search(rf"\b{year}\b", evidence):
+        return set()
+    return {n for n, d in dates.items() if d.month == month and (year is None or d.year == year)}
+
+
+def _evidence_spans(statements, body):
+    """Find each verbatim quote in order, rejecting overlap and partial words."""
+    spans = []
+    cursor = 0
+    for statement in statements:
+        quote = statement.get("evidence") if isinstance(statement, dict) else None
+        if not isinstance(quote, str) or not quote.strip():
+            raise ClassificationError("Missing statement evidence")
+        quote = _restore_symbols(quote.strip(), body)
+        start = body.find(quote, cursor)
+        end = start + len(quote)
+        partial = start >= 0 and (
+            (start > 0 and body[start - 1].isalnum() and quote[0].isalnum())
+            or (end < len(body) and body[end].isalnum() and quote[-1].isalnum())
+        )
+        if start < 0 or partial:
+            spans.append((quote, None, None))
+        else:
+            spans.append((quote, start, end))
+            cursor = end
+    return spans
+
+
+def _safe_evidence(body, spans, index, rows, intent):
+    quote, start, end = spans[index]
+    if start is None:
+        return False
+    before = next((e for _, _, e in reversed(spans[:index]) if e is not None), 0)
+    following = next(((q, s) for q, s, _ in spans[index + 1:] if s is not None), ("", len(body)))
+    after_quote, after_start = following
+    before_gap = body[before:start]
+    after_gap = body[end:after_start]
+    for gap in (before_gap, after_gap):
+        if _numbers(gap, rows) or intent != "other" and QUALIFIER.search(gap):
+            return False
+    if intent == "other":
+        return True
+    attached = after_quote.lstrip(" ,;:\t\r\n")
+    lead_word = QUALIFIER.match(attached)
+    if lead_word and (lead_word[0].lower() in {"except", "excluding", "unless", "if"}
+                      or not re.search(r"[.!?]", quote[-1:] + after_gap)):
+        return False
+    return True
+
 
 def _merge(existing, entry):
     if existing == entry:
@@ -129,14 +339,48 @@ def _restore_symbols(text, body):
     return body[start:start + len(text)]
 
 
-def resolve_statements(result, body, invoices, original, thread=()):
+def _legacy_statement_scope(body, quote, kind, ids, rows, original, thread, records, cursor, count):
+    """Read saved pre-selector provider outputs during offline replay."""
+    pos = body.find(quote, cursor)
+    adjacent = pos >= cursor and not body[cursor:pos].strip(" \t\r\n.,;:!?")
+    previous = records[-1]["invoice_numbers"] if records and adjacent else []
+    if pos >= 0:
+        cursor = pos + len(quote)
+    elif quote in body:
+        cursor = len(body)
+    named = _numbers(quote, rows)
+    if (previous and kind != "ambiguous" and not named and CONTINUATION.match(quote)
+            and not any(pattern.search(quote) for pattern in (UNCERTAIN, OTHERS, EXCEPT))):
+        targets = set(previous)
+        kind = records[-1]["reference_type"]
+    else:
+        if kind == "explicit" and not named and ids == [original]:
+            kind = "original"
+        elif kind == "original" and named == {original}:
+            kind = "explicit"
+        targets = _scope(quote, kind, original, rows, thread)
+    if quote not in body or (kind == "original" and ids and original not in ids):
+        targets = set()
+    if set(ids) != targets and kind != "original":
+        targets = set()
+    if count == 1 and targets and targets != _scope(body, kind, original, rows, thread):
+        targets = set()
+    return targets, kind, cursor
+
+
+def resolve_statements(result, body, invoices, original, thread=(), *, require_structured=False):
     rows = {row["invoice_no"]: row for row in invoices}
     statements = result.get("statements") if isinstance(result, dict) else None
     if not rows or not isinstance(statements, list) or not 1 <= len(statements) <= 64:
         raise ClassificationError("Expected one or more reply statements")
+    structured = require_structured or any(
+        isinstance(statement, dict) and SELECTOR_FIELDS.intersection(statement)
+        for statement in statements
+    )
+    spans = _evidence_spans(statements, body) if structured else None
     entries, records = {}, []
     last_end = 0
-    for statement in statements:
+    for index, statement in enumerate(statements):
         if not isinstance(statement, dict):
             raise ClassificationError("Invalid statement")
         kind = statement.get("reference_type")
@@ -150,34 +394,27 @@ def resolve_statements(result, body, invoices, original, thread=()):
             raise ClassificationError("Invalid statement or unverified invoice")
         quote = _restore_symbols(quote.strip(), body)
         reason = _restore_symbols(statement.get("dispute_reason"), body)
-        pos = body.find(quote, last_end)
-        adjacent = pos >= last_end and not body[last_end:pos].strip(" \t\r\n.,;:!?")
-        previous = records[-1]["invoice_numbers"] if records and adjacent else []
-        if pos >= 0:
-            last_end = pos + len(quote)
-        elif quote in body:
-            last_end = len(body)
-        ids_in_quote = _numbers(quote, rows)
-        # Only inherit from the immediately preceding, unambiguous statement.
-        if (previous and kind != "ambiguous" and not ids_in_quote
-                and CONTINUATION.match(quote) and not UNCERTAIN.search(quote)
-                and not OTHERS.search(quote) and not EXCEPT.search(quote)):
-            scope = set(previous) if set(ids) == set(previous) else set()
-            kind = records[-1]["reference_type"]
+        if structured:
+            _, pos, _ = spans[index]
+            previous = []
+            if index and pos is not None and spans[index - 1][2] is not None:
+                gap = body[spans[index - 1][2]:pos].strip(" \t\r\n.,;:!?").lower()
+                if gap in ("", "and", "then", "and then") and records[-1]["intent"] in {
+                    "payment_claim", "promise_to_pay",
+                }:
+                    previous = records[-1]["invoice_numbers"]
+            scope = _structured_scope(
+                statement, quote, original, rows, thread,
+                previous if intent == "promise_to_pay" else [],
+            )
+            if not _safe_evidence(body, spans, index, rows, intent):
+                scope = set()
+            if scope and statement["scope"] == "previous":
+                kind = records[-1]["reference_type"]
         else:
-            # Normalize the label only when the independent ID evidence agrees.
-            if kind == "explicit" and not ids_in_quote and ids == [original]:
-                kind = "original"
-            elif kind == "original" and ids_in_quote == {original}:
-                kind = "explicit"
-            scope = _scope(quote, kind, original, rows, thread)
-        if quote not in body or (kind == "original" and ids and original not in ids):
-            scope = set()
-        if set(ids) != scope and kind != "original":
-            scope = set()
-        # A provider can omit an exclusion or qualifier by quoting only the invoice ID.
-        if len(statements) == 1 and scope and scope != _scope(body, kind, original, rows, thread):
-            scope = set()
+            scope, kind, last_end = _legacy_statement_scope(
+                body, quote, kind, ids, rows, original, thread, records, last_end, len(statements),
+            )
         # Validate statement details even on unresolved references before JSONB storage.
         details = validate_details(intent, {**statement, "dispute_reason": reason})
         records.append({

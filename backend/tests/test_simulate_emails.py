@@ -9,10 +9,29 @@ from unittest.mock import patch
 
 from app.ai.schemas import ClassificationError
 from app.cli.evaluate_replies import FIXTURE_DIR
-from app.cli.simulate_emails import main, simulate, score
+from app.cli.simulate_emails import main, save, simulate, score
 
 
 class SimulationTests(unittest.TestCase):
+    def test_report_write_retries_temporary_destination_lock(self):
+        replace = Path.replace
+        attempts = 0
+
+        def replace_after_unlock(source, target):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise PermissionError("destination is open")
+            return replace(source, target)
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+            with patch.object(Path, "replace", replace_after_unlock), patch("app.cli.simulate_emails.time.sleep"):
+                save(path, {"result": "ok"})
+            self.assertEqual(json.loads(path.read_text()), {"result": "ok"})
+            self.assertEqual(attempts, 2)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_threads_use_actual_candidates_without_live_connections(self):
         folder = FIXTURE_DIR if FIXTURE_DIR.is_dir() else Path("/data")
         with patch("app.core.database.get_engine", side_effect=AssertionError), \

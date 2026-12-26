@@ -39,6 +39,7 @@ export interface WorkspaceProps {
   health?: AutomationHealth;
   healthError?: string;
   onRetryJob?: (job: FailedJob) => Promise<void>;
+  onDismissReply?: (job: FailedJob) => Promise<void>;
   automationPending?: AutomationAction | null;
   automationActionError?: string;
   onAutomationAction?: (action: AutomationAction) => Promise<void>;
@@ -51,7 +52,7 @@ function EmptyState({ icon, title, description }: { icon: IconName; title: strin
 export default function Workspace({
   invoices = [], activity = [], reviews = [], loading = false, connected = false,
   error, onRetry, onDecision, automation, automationError, automationPending,
-  automationActionError, onAutomationAction, health, healthError, onRetryJob,
+  automationActionError, onAutomationAction, health, healthError, onRetryJob, onDismissReply,
 }: WorkspaceProps) {
   const [view, setView] = useState<View>("attention");
   const [queue, setQueue] = useState<Status | null>(null);
@@ -292,7 +293,7 @@ export default function Workspace({
                   <EmptyState icon="clock" title={automationError ? "Automation unavailable" : "Loading automation"} description="The agent reports whether it can send follow-ups." />
                 )}
               </section>
-              <WorkerHealth health={health} error={healthError} onRefresh={onRetry} onRetry={onRetryJob} />
+              <WorkerHealth health={health} error={healthError} onRefresh={onRetry} onRetry={onRetryJob} onDismiss={onDismissReply} />
             </>
           )}
         </main>

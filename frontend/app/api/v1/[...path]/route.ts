@@ -13,7 +13,8 @@ async function proxy(request: NextRequest, { params }: Context) {
   const writable =
     /^reviews\/[a-zA-Z0-9_-]+\/resolve$/.test(endpoint) ||
     /^automation\/(start|pause|resume)$/.test(endpoint) ||
-    /^automation\/jobs\/(inbound|outbound)\/\d+\/retry$/.test(endpoint);
+    /^automation\/jobs\/(inbound|outbound)\/\d+\/retry$/.test(endpoint) ||
+    /^automation\/jobs\/inbound\/\d+\/dismiss$/.test(endpoint);
 
   if (!(request.method === "GET" ? readable : writable)) {
     return Response.json({ detail: "Unknown workspace endpoint." }, { status: 404 });

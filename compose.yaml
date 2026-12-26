@@ -15,6 +15,10 @@ x-backend: &backend
     OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b}
     GEMINI_API_KEY: ${GEMINI_API_KEY:-}
     GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.1-flash-lite}
+    LLM_GEMINI_TIMEOUT_SECONDS: ${LLM_GEMINI_TIMEOUT_SECONDS:-45}
+    LLM_OLLAMA_TIMEOUT_SECONDS: ${LLM_OLLAMA_TIMEOUT_SECONDS:-120}
+    LLM_OLLAMA_CONTEXT_SIZE: ${LLM_OLLAMA_CONTEXT_SIZE:-8192}
+    LLM_MAX_INPUT_BYTES: ${LLM_MAX_INPUT_BYTES:-24000}
     PLAYBOOK_DAY_SECONDS: ${PLAYBOOK_DAY_SECONDS:-60}
     FINAL_GRACE_DAYS: ${FINAL_GRACE_DAYS:-1}
     EMAIL_DAILY_LIMIT: ${EMAIL_DAILY_LIMIT:-100}
@@ -63,6 +67,13 @@ services:
   worker:
     <<: *backend
     command: ["python", "-m", "app.workers.scheduler"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  reply-worker:
+    <<: *backend
+    command: ["python", "-m", "app.workers.replies"]
     depends_on:
       migrate:
         condition: service_completed_successfully

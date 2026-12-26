@@ -38,22 +38,52 @@ def _provider_claim():
     }
 
 
+def _structured_claim(result):
+    return {**result, "statements": [{
+        **result["statements"][0], "scope": "original", "expected_count": None,
+        "excluded_invoice_numbers": [], "reference_value": None, "selector_evidence": None,
+    }]}
+
+
 class ClassifierTests(unittest.TestCase):
-    @patch("app.ai.classifier._provider_request")
-    def test_clear_tomorrow_promise_uses_local_receipt_date(self, provider) -> None:
-        for reply in ("will pay tommorow", "I’ll pay tomorrow."):
+    promise_cases = (
+        ("Will pay tomorrow.", "2027-01-01"),
+        ("will pay tommorow", "2027-01-01"),
+        ("I’ll pay the day after tomorrow.", "2027-01-02"),
+        ("We will pay soon.", None),
+    )
+
+    @staticmethod
+    def classify_promise(reply):
+        return classify_reply(
+            body=reply, subject="INV-103",
+            received_local="2026-12-31T00:10:00+05:30",
+            invoices=[{"invoice_no": "INV-103", "outstanding": "78110.00"}],
+        )
+
+    def test_promise_wording_and_local_receipt_time_reach_provider(self):
+        for reply, _ in self.promise_cases:
+            with self.subTest(reply=reply), patch.dict(os.environ, {}, clear=True), patch(
+                "app.ai.classifier.build_opener"
+            ) as opener:
+                opener.return_value.open.side_effect = TimeoutError
+                with self.assertRaisesRegex(ClassificationError, "request could not be completed"):
+                    self.classify_promise(reply)
+                request = opener.return_value.open.call_args.args[0]
+                contents = json.loads(json.loads(request.data)["messages"][-1]["content"])
+                self.assertEqual(contents["reply"], reply)
+                self.assertEqual(contents["receipt_time_asia_kolkata"], "2026-12-31T00:10:00+05:30")
+                self.assertEqual(contents["original_invoice"], "INV-103")
+
+    @unittest.skipUnless(os.getenv("LIVE_PROMISE_TESTS") == "1", "requires a configured model")
+    def test_live_promise_dates(self):
+        for reply, expected in self.promise_cases:
             with self.subTest(reply=reply):
-                model, result = classify_reply(
-                    body=reply, subject="INV-103",
-                    received_local="2026-12-24T00:10:00+05:30",
-                    invoices=[{"invoice_no": "INV-103", "outstanding": "78110.00"}],
-                )
-                self.assertEqual(model, "rule:explicit-tomorrow-promise")
-                self.assertEqual(result["invoices"][0]["intent"], "promise_to_pay")
-                self.assertEqual(result["invoices"][0]["promises"], [
-                    {"amount": None, "date": "2026-12-25"},
-                ])
-        provider.assert_not_called()
+                _, result = self.classify_promise(reply)
+                entry, = result["invoices"]
+                self.assertEqual(entry["invoice_no"], "INV-103")
+                self.assertEqual(entry["intent"], "promise_to_pay")
+                self.assertEqual(entry["promises"], [{"amount": None, "date": expected}])
 
     @patch("app.ai.classifier._provider_request", side_effect=ClassificationError("provider called"))
     def test_conditional_or_multi_invoice_reply_still_uses_provider(self, provider) -> None:
@@ -82,8 +112,14 @@ class ClassifierTests(unittest.TestCase):
 
     def test_ollama_requests_a_schema_without_requiring_cloud_credentials(self) -> None:
         result = _provider_claim()
-        response = {"done": True, "done_reason": "stop", "message": {"content": json.dumps(result)}}
-        with patch.dict(os.environ, {}, clear=True), patch("app.ai.classifier.build_opener") as opener:
+        response = {
+            "done": True, "done_reason": "stop",
+            "message": {"content": json.dumps(_structured_claim(result))},
+        }
+        with (
+            patch.dict(os.environ, {"OLLAMA_MODEL": "qwen2.5:7b"}, clear=True),
+            patch("app.ai.classifier.build_opener") as opener,
+        ):
             opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
             model, analysis = self.classify()
             self.assertEqual(model, "ollama:qwen2.5:7b")
@@ -99,10 +135,13 @@ class ClassifierTests(unittest.TestCase):
     def test_gemini_uses_native_api_and_ignores_thought_parts(self) -> None:
         result = _provider_claim()
         response = {"candidates": [{"finishReason": "STOP", "content": {"parts": [
-            {"thought": True, "text": "ignored"}, {"text": json.dumps(result)},
+            {"thought": True, "text": "ignored"}, {"text": json.dumps(_structured_claim(result))},
         ]}}]}
         with (
-            patch.dict(os.environ, {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "test-key"}, clear=True),
+            patch.dict(os.environ, {
+                "LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "test-key",
+                "GEMINI_MODEL": "gemini-3.1-flash-lite",
+            }, clear=True),
             patch("app.ai.classifier.build_opener") as opener,
         ):
             opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
@@ -139,9 +178,19 @@ class ClassifierTests(unittest.TestCase):
         result = _result("INV-121", "payment_claim")
         with self.assertRaises(ClassificationError):
             validate_analysis(result, {"INV-122"})
-        result["claimed_amount"] = "200,000"
+        result["claimed_amount"] = "200,00"
         with self.assertRaises(ClassificationError):
             validate_analysis(result, {"INV-121"})
+
+    def test_normalizes_grouped_amounts(self) -> None:
+        for formatted in ("200,000", "2,00,000"):
+            with self.subTest(formatted=formatted):
+                result = _result("INV-121", "payment_claim", "promise_to_pay")
+                result["claimed_amount"] = formatted
+                result["invoices"][1]["promises"][0]["amount"] = "20,000"
+                normalized = validate_analysis(result, {"INV-121"})
+                self.assertEqual(normalized["claimed_amount"], "200000")
+                self.assertEqual(normalized["invoices"][1]["promises"][0]["amount"], "20000")
 
     def test_unusable_date_remains_unknown(self) -> None:
         result = _result("INV-121", "promise_to_pay")

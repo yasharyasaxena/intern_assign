@@ -15,7 +15,7 @@ from app.models import (
     OutboundJob,
     WorkerHealth,
 )
-from app.services.operations import _health_snapshot, retry_inbound
+from app.services.operations import _health_snapshot, dismiss_inbound, retry_inbound
 from app.workers.heartbeat import _worker_status, record_worker_health
 from app.email.outbound.jobs import retry_job
 from sqlalchemy import create_engine, select
@@ -71,6 +71,7 @@ class OperationsTests(unittest.TestCase):
         record_worker_health(engine, now, last_success_at=now)
         record_worker_health(engine, now + timedelta(seconds=2))
         record_worker_health(engine, now + timedelta(seconds=1))
+        record_worker_health(engine, now, worker_id=2, last_success_at=now)
         with Session(engine) as session, session.begin():
             customer = Customer(
                 name="Test", contact_name="Test User", contact_email="test@example.com"
@@ -105,9 +106,11 @@ class OperationsTests(unittest.TestCase):
             failed_reply = InboundEvent(
                 provider="resend",
                 provider_event_id="test-failed",
-                payload={},
+                payload={"_verified_match": {"ids": [invoice.id]}},
                 last_error="Classifier unavailable.",
-                attempts=MAX_ATTEMPTS,
+                stage="FAILED",
+                attempts=1,
+                verified_customer_id=customer.id,
             )
             pending_reply = InboundEvent(
                 provider="resend", provider_event_id="test-pending", payload={}
@@ -120,10 +123,14 @@ class OperationsTests(unittest.TestCase):
                 (now + timedelta(seconds=2)).isoformat(),
             )
             self.assertEqual(snapshot["worker"]["lastSuccess"], now.isoformat())
+            self.assertEqual(snapshot["replyWorker"]["lastSuccess"], now.isoformat())
             self.assertEqual(snapshot["pendingReplies"], 1)
             self.assertEqual(snapshot["failedInbound"], 1)
             self.assertEqual(snapshot["failedOutbound"], 1)
             self.assertTrue(all(item["retryable"] for item in snapshot["failedJobs"]))
+            inbound = next(item for item in snapshot["failedJobs"] if item["direction"] == "inbound")
+            self.assertEqual(inbound["affectedInvoices"], [invoice.invoice_no])
+            self.assertTrue(inbound["dismissible"])
 
             retry_job(session, job.id, now)
             retry_inbound(session, failed_reply.id, now)
@@ -141,3 +148,11 @@ class OperationsTests(unittest.TestCase):
             self.assertEqual(
                 replies[0].details["previous_error"], "Classifier unavailable."
             )
+            failed_reply.stage = "FAILED"
+            dismiss_inbound(session, failed_reply.id, now)
+            self.assertEqual(failed_reply.stage, "DISMISSED")
+            self.assertEqual(failed_reply.processed_at, now)
+            audit = session.scalar(select(ActivityLog).where(
+                ActivityLog.event_type == "REPLY_FAILURE_DISMISSED",
+            ))
+            self.assertEqual(audit.details["invoice_ids"], [invoice.id])

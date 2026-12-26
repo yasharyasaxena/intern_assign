@@ -3,10 +3,11 @@ import os
 from urllib.parse import urlsplit
 
 from app.ai.prompts import POLICY
+from app.ai.providers.settings import integer_setting
 from app.ai.schemas import ClassificationError, SCHEMA
 
 
-OLLAMA_MODEL_DEFAULT = "qwen2.5:7b"
+OLLAMA_MODEL_DEFAULT = "qwen3.5:4b"
 
 
 def request_config() -> tuple[str, str, str, dict[str, str], int]:
@@ -20,7 +21,18 @@ def request_config() -> tuple[str, str, str, dict[str, str], int]:
     except ValueError as exc:
         raise ClassificationError("OLLAMA_BASE_URL must be an HTTP(S) server URL") from exc
     model = os.getenv("OLLAMA_MODEL", "").strip() or OLLAMA_MODEL_DEFAULT
-    return "ollama", model, f"{base}/api/chat", headers, 120
+    return (
+        "ollama", model, f"{base}/api/chat", headers,
+        integer_setting("LLM_OLLAMA_TIMEOUT_SECONDS", 120, 1, 240),
+    )
+
+
+def context_size() -> int:
+    return integer_setting("LLM_OLLAMA_CONTEXT_SIZE", 8192, 2048, 262144)
+
+
+def usage(answer: dict) -> tuple[int | None, int | None]:
+    return answer.get("prompt_eval_count"), answer.get("eval_count")
 
 
 def payload(model: str, serialized: str) -> dict:
@@ -33,7 +45,7 @@ def payload(model: str, serialized: str) -> dict:
         "stream": False,
         "think": False,
         "format": SCHEMA,
-        "options": {"temperature": 0, "num_ctx": 8192},
+        "options": {"temperature": 0, "num_ctx": context_size()},
     }
 
 

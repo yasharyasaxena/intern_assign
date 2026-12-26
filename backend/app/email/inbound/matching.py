@@ -39,19 +39,26 @@ class _VisibleHTML(HTMLParser):
 
 
 def clean_body(text: object, html: object) -> str:
+    return clean_body_with_limit(text, html)[0]
+
+
+def clean_body_with_limit(text: object, html: object) -> tuple[str, bool]:
+    truncated = False
     if not isinstance(text, str) or not text.strip():
         if not isinstance(html, str):
-            return ""
+            return "", False
+        truncated = len(html) > 200000
         parser = _VisibleHTML()
         parser.feed(html[:200000])
         text = "".join(parser.chunks)
+    truncated = truncated or len(text) > 100000
     lines = []
     for line in text[:100000].splitlines():
         if QUOTED.match(line):
             break
         if not line.lstrip().startswith(">"):
             lines.append(line)
-    return "\n".join(lines).replace("\x00", "").strip()
+    return "\n".join(lines).replace("\x00", "").strip(), truncated
 
 
 def _address(value: object) -> str:

@@ -49,6 +49,8 @@ def _record_promises(session, invoice, message, entries, claimed):
 
 
 def expire_promises(now=None):
+    from app.email.outbound.jobs import verified_reply_pending
+
     now = now or datetime.now(UTC)
     today = now.astimezone(ZoneInfo("Asia/Kolkata")).date()
     with Session(get_engine()) as session, session.begin():
@@ -59,6 +61,8 @@ def expire_promises(now=None):
             Invoice.id.in_(due), Invoice.status.not_in(TERMINAL),
         ).order_by(Invoice.id).with_for_update(skip_locked=True))
         for invoice in invoices:
+            if verified_reply_pending(session, invoice):
+                continue
             for promise in session.scalars(select(PaymentPromise).where(
                 PaymentPromise.invoice_id == invoice.id, PaymentPromise.status == "ACTIVE",
                 PaymentPromise.promised_date < today,

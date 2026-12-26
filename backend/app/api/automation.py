@@ -10,7 +10,7 @@ from app.api.dependencies import check_operator_origin
 from app.core.database import get_engine
 from app.email.outbound import campaign, jobs
 from app.models import AutomationSettings, Invoice, InvoiceStatus
-from app.services.operations import _health_snapshot, retry_inbound
+from app.services.operations import _health_snapshot, dismiss_inbound, retry_inbound
 
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(check_operator_origin)])
@@ -83,3 +83,15 @@ def retry_failed_job(direction: Literal["inbound", "outbound"], job_id: int):
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from None
     return {"queued": True}
+
+
+@router.post("/automation/jobs/inbound/{job_id}/dismiss")
+def dismiss_failed_reply(job_id: int):
+    if not 1 <= job_id <= 2_147_483_647:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    try:
+        with Session(get_engine()) as session, session.begin():
+            dismiss_inbound(session, job_id, datetime.now(UTC))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from None
+    return {"dismissed": True}

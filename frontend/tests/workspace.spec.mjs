@@ -77,12 +77,26 @@ test("leaves live campaign startup disabled without credentials", async (context
   await page.getByRole("button", { name: "Automation", exact: true }).click();
   await page.getByRole("region", { name: "Automation controls" }).waitFor();
   assert.equal(await page.getByRole("button", { name: "Start chasing", exact: true }).isDisabled(), true);
-  await page.getByRole("region", { name: "Worker health" }).getByText("Last heartbeat").waitFor();
+  const health = page.getByRole("region", { name: "Worker health" });
+  await health.getByText("Last heartbeat").waitFor();
+  await health.getByText("Reply worker status", { exact: true }).waitFor();
+  await health.getByText("Oldest pending reply", { exact: true }).waitFor();
 
   const response = await page.request.get("/api/v1/automation/status");
   assert.equal(response.ok(), true);
   const { ready, chasing, configured } = await response.json();
   assert.deepEqual({ ready, chasing, configured }, { ready: expectedReady, chasing: 0, configured: false });
+});
+
+test("dismisses a failed reply through Automation", { skip: process.env.E2E_DISMISS_REPLY !== "1" }, async (context) => {
+  const page = await openWorkspace(context);
+  await page.getByRole("button", { name: "Automation", exact: true }).click();
+  const failed = page.getByRole("listitem").filter({ hasText: "Test classifier failure" });
+  await failed.getByText("Reminders held for INV-101").waitFor();
+  page.once("dialog", (dialog) => dialog.accept());
+  await failed.getByRole("button", { name: "Dismiss reply" }).click();
+  await page.getByText("Failed reply dismissed.", { exact: true }).waitFor();
+  await failed.waitFor({ state: "detached" });
 });
 
 test("rejects only INV-102 on a shared payment reply", { skip: process.env.E2E_SHARED_PAYMENT !== "1" }, async (context) => {

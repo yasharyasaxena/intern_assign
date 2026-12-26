@@ -8,7 +8,6 @@ from sqlalchemy import text
 
 from app.core.config import scheduler_interval
 from app.core.database import get_engine
-from app.email.inbound.processing import tick as process_replies
 from app.email.outbound.jobs import tick as process_outbound
 from app.services.promises import expire_promises
 from app.workers.heartbeat import _keep_heartbeat, _report
@@ -43,7 +42,6 @@ def main() -> None:
             _report(engine, last_cycle_started_at=datetime.now(UTC))
             failed = []
             for label, operation in (
-                ("Reply processing", process_replies),
                 ("Promise expiration", expire_promises),
                 ("Email scheduling", dispatch_reminders),
             ):

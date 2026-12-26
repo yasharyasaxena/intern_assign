@@ -17,7 +17,7 @@ Start at [main.py](backend/app/main.py) for HTTP routes or [scheduler.py](backen
 | `services/` | Invoice transitions, reply handling, promises, payment review and dashboard queries |
 | `email/` | Inbound matching and processing, outbound campaigns, playbook and delivery jobs |
 | `ai/` | Prompt, output schema, validation and Gemini/Ollama adapters |
-| `workers/` | Scheduler and worker heartbeat |
+| `workers/` | Reminder scheduler, inbound reply worker, and worker health |
 | `cli/` | Invoice import and reply evaluation |
 
 For a payment claim, trace `email/inbound/processing.py` through `services/replies.py`, then follow the reviewer decision from `api/reviews.py` to `services/reviews.py` and `services/payments.py`.
@@ -35,7 +35,7 @@ docker compose up --build --detach --wait
 docker compose exec backend python -m app.cli.import_invoices /data/invoices.csv
 ```
 
-The first import loads 43 invoices across 20 customers. You can rerun the import with the same CSV. Compose applies Alembic migrations before starting the API and worker, and keeps PostgreSQL data in the `postgres-data` volume.
+The first import loads 43 invoices across 20 customers. You can rerun the import with the same CSV. Compose applies Alembic migrations before starting the API and workers, and keeps PostgreSQL data in the `postgres-data` volume.
 
 - Workspace at [localhost:3000](http://localhost:3000)
 - API readiness at [localhost:8000/health](http://localhost:8000/health)
@@ -54,11 +54,13 @@ Copy `.env.example` to `.env` if you have not already done so. Choose one provid
 | Ollama (default) | Set `LLM_PROVIDER=ollama`. Start Ollama on the host and run `ollama pull qwen2.5:7b`. Compose uses `OLLAMA_BASE_URL=http://host.docker.internal:11434` by default on Docker Desktop. For a backend running directly on the same host as Ollama, use `http://127.0.0.1:11434`. [Ollama chat API](https://docs.ollama.com/api/chat) |
 | Gemini | Set `LLM_PROVIDER=gemini` and add `GEMINI_API_KEY`. The default `GEMINI_MODEL` is `gemini-3.1-flash-lite`. [Gemini API reference](https://ai.google.dev/api/generate-content) |
 
-Override `OLLAMA_MODEL` or `GEMINI_MODEL` to use another model with structured JSON support. The worker validates the output before applying invoice rules. It does not switch providers automatically when a request fails.
+Override `OLLAMA_MODEL` or `GEMINI_MODEL` to use another model with structured JSON support. Each eligible reply gets one extraction request. The model interprets the reply and proposes structured invoice references. Python checks the cited evidence against the reply and resolves those references against verified customer invoices.
+
+Set `LLM_GEMINI_TIMEOUT_SECONDS` or `LLM_OLLAMA_TIMEOUT_SECONDS` to change request timeouts (45 and 120 seconds by default). `LLM_MAX_INPUT_BYTES` limits serialized reply context to 24,000 bytes by default. Ollama also reserves room in its `LLM_OLLAMA_CONTEXT_SIZE` window, which defaults to 8,192 tokens. Oversized requests surface in Automation for review.
 
 ## Architecture
 
-- `backend/app` contains FastAPI, the CSV importer, the playbook scheduler, the signed email webhook, and the invoice lifecycle. The worker handles incoming replies and expired promises before processing queued sends.
+- `backend/app` contains FastAPI, the CSV importer, the playbook scheduler, the signed email webhook, and the invoice lifecycle. The reply worker claims inbound events in PostgreSQL, runs inference outside the claim transaction, and saves validated analysis before applying invoice changes. The scheduler handles reminders and promise expiration independently.
 - `backend/migrations` defines the PostgreSQL schema under Alembic. Compose runs `alembic upgrade head` through the one-shot `migrate` service.
 - `frontend` contains the TypeScript and Next.js workspace for review, invoices, and activity.
 - The assignment's CSV, playbook, and sample replies remain under `followup-agent-assignment/followup-agent-assignment`. Compose mounts them read-only under `/data` for backend commands.
@@ -85,7 +87,7 @@ Use **Needs attention** to confirm or reject payment claims, resolve disputes, r
 
 - **All invoices** shows balances, playbook progress, and the email conversation. Export CSV keeps the current search and filters.
 - **Activity** records what happened and why. Filter it to find a particular invoice or event.
-- **Automation** shows the worker heartbeat, submission count, pending replies, and jobs that need operator attention. Retrying an inbound job resumes processing the stored event. An outbound retry uses the original idempotency key and is available only while the original step is still eligible and the key is within its safe retry window.
+- **Automation** shows scheduler and reply worker health, pending reply age and jobs that need operator attention. A verified failed reply holds reminders for the affected invoices. Retry the reply to resume processing, or dismiss it to release the hold. Both actions appear in Activity. An outbound retry uses the original idempotency key while the step and key are still eligible.
 
 ### Walk through a live campaign
 

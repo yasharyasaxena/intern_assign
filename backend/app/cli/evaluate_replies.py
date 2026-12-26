@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import re
@@ -11,7 +12,8 @@ from decimal import Decimal
 from pathlib import Path
 
 from app.ai.classifier import classifier_identity, classify_reply
-from app.ai.schemas import ClassificationError
+from app.ai.prompts import POLICY
+from app.ai.schemas import ClassificationError, SCHEMA
 from app.ai.validation import validate_analysis
 
 REFERENCE_TIME = "2026-12-22T12:00:00+05:30"
@@ -157,6 +159,11 @@ def grade(case: Case, prediction: dict) -> dict:
         "intents_match": intents == case.expected_intents,
         "targets_match": {entry["invoice_no"] for entry in entries}
         == case.invoice_numbers,
+        "invoice_intents_match": {
+            (entry["invoice_no"], entry["intent"]) for entry in entries
+        } == {
+            (number, intent) for number in case.invoice_numbers for intent in case.expected_intents
+        },
         "expected_intents": sorted(case.expected_intents),
         "predicted_intents": sorted(intents),
     }
@@ -176,15 +183,25 @@ def grade(case: Case, prediction: dict) -> dict:
     return result
 
 
-def completed_cases(path: Path, model: str) -> dict[int, dict]:
+def evaluation_fingerprint(samples: Path, invoices: Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(json.dumps([POLICY, SCHEMA, INTENT_LABELS, REFERENCE_TIME], sort_keys=True).encode())
+    for file in (samples, invoices):
+        digest.update(hashlib.sha256(file.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def completed_cases(path: Path, model: str, fingerprint: str) -> dict[int, dict]:
     report = json.loads(path.read_text(encoding="utf-8-sig"))
     if (
         not isinstance(report, dict)
-        or report.get("context") != "customer-v1"
+        or report.get("context") != "customer-v2"
         or report.get("model") != model
         or report.get("receipt_time") != REFERENCE_TIME
     ):
-        raise ValueError("Resume report must use the same model, reference time and customer-v1 context")
+        raise ValueError("Resume report must use the same model, reference time and customer-v2 context")
+    if report.get("fingerprint") != fingerprint:
+        raise ValueError("Resume report uses different fixtures, prompt or schema")
     cases = report.get("cases")
     if not isinstance(cases, list):
         raise ValueError("Resume report must contain a cases array")
@@ -196,7 +213,9 @@ def completed_cases(path: Path, model: str) -> dict[int, dict]:
             raise ValueError("Resume report contains an invalid or duplicate case ID")
         seen.add(number)
         if "error" not in case:
-            if not all(isinstance(case.get(field), bool) for field in ("intents_match", "targets_match")):
+            if not all(isinstance(case.get(field), bool) for field in (
+                "intents_match", "targets_match", "invoice_intents_match",
+            )):
                 raise ValueError(f"Resume report case {number} is missing evaluation results")
             completed[number] = case
     return completed
@@ -204,10 +223,11 @@ def completed_cases(path: Path, model: str) -> dict[int, dict]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    folder = FIXTURE_DIR if FIXTURE_DIR.is_dir() else Path("/data")
     parser.add_argument(
-        "--samples", type=Path, default=FIXTURE_DIR / "sample_replies.md"
+        "--samples", type=Path, default=folder / "sample_replies.md"
     )
-    parser.add_argument("--invoices", type=Path, default=FIXTURE_DIR / "invoices.csv")
+    parser.add_argument("--invoices", type=Path, default=folder / "invoices.csv")
     parser.add_argument(
         "--case", type=int, action="append", choices=range(1, len(INTENT_LABELS) + 1),
         metavar="ID", help="Limit evaluation to this sample ID. Repeat for more cases.",
@@ -231,15 +251,17 @@ def main() -> None:
     if not math.isfinite(args.interval) or args.interval < 0:
         parser.error("--interval must be a finite nonnegative number")
     model = None
+    fingerprint = None
     completed = {}
     if args.live:
         try:
             model = classifier_identity()
-        except ClassificationError as exc:
+            fingerprint = evaluation_fingerprint(args.samples, args.invoices)
+        except (ClassificationError, OSError) as exc:
             parser.error(str(exc))
         if args.resume:
             try:
-                completed = completed_cases(args.resume, model)
+                completed = completed_cases(args.resume, model, fingerprint)
             except (ValueError, OSError) as exc:
                 parser.error(str(exc))
     cases = load_cases(args.samples, args.invoices)
@@ -299,6 +321,7 @@ def main() -> None:
     names = (
         "intents_match",
         "targets_match",
+        "invoice_intents_match",
         "claim_amount_matches",
         "promise_dates_match",
     )
@@ -307,7 +330,8 @@ def main() -> None:
             {
                 "receipt_time": REFERENCE_TIME,
                 "model": model,
-                "context": "customer-v1",
+                "context": "customer-v2",
+                "fingerprint": fingerprint,
                 "cases": results,
                 "summary": {
                     name: {

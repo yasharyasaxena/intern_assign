@@ -10,17 +10,17 @@ With Docker Desktop running and a classifier configured in `.env`, run this from
 .\scripts\simulate.ps1
 ```
 
-Open [the simulation workspace](http://localhost:3100). The script imports all 43 invoices, starts INV-101 through INV-105 and queues four replies. No need to click **Start chasing**. Live delivery is disabled, so the live email configuration warning is expected. The worker simulates reminder delivery and processes replies in the background. Check **Activity** and **Automation** for progress and retries.
+Open [the simulation workspace](http://localhost:3100). The script imports all 43 invoices, starts INV-101 through INV-105 and queues four replies. No need to click **Start chasing**. Live delivery is disabled, so the live email configuration warning is expected. The scheduler simulates reminder delivery, and the reply worker processes replies in the background. Check **Activity** and **Automation** for progress and retries.
 
 | Invoice | Simulated behavior |
 |---|---|
-| INV-101 | Promises payment tomorrow using the built-in rule |
+| INV-101 | Promises payment tomorrow |
 | INV-102 | Stays silent through follow-ups and final grace |
 | INV-103 | Disputes the amount |
 | INV-104 | Claims payment, requiring human review |
 | INV-105 | Acknowledges receipt while reminders continue |
 
-The last three replies use the configured classifier. Gemini sends reply text and invoice context to Google. For local inference use Ollama with the configured model running. Use `-EnvFile .env.smoke` to choose a different configuration. The override clears Resend credentials, disables email, and pins PostgreSQL to a dedicated database and volume. It uses ports 3100 and 8100 and requires Docker Compose 2.24.4 or newer for `!override`.
+All four replies use the configured classifier. Gemini sends reply text and invoice context to Google. For local inference use Ollama with the configured model running. Use `-EnvFile .env.smoke` to choose a different configuration. The override clears Resend credentials, disables email, and pins PostgreSQL to a dedicated database and volume. It uses ports 3100 and 8100 and requires Docker Compose 2.24.4 or newer for `!override`.
 
 For additional replies, choose one of these commands. Repeating the same case or identical custom text in a cycle skips duplicate processing.
 
@@ -139,7 +139,19 @@ The JSON separates raw model responses from accepted statements. The combined sc
 
 ### Evaluate text directly
 
+To check relative dates, misspellings and vague promises across New Year, run "docker compose exec -e LIVE_PROMISE_TESTS=1 backend python -m unittest discover -s tests -p test_reply_processing.py -k test_live_promise_dates". This sends four synthetic replies to the configured model.
+
 Use the evaluator to test the model on the supplied text. The command loads all fixture invoices directly and does not depend on the four imported into the workspace. It uses a fixed receipt date of **22 Dec 2026** so relative promises can be scored consistently.
+
+The benchmark runs the 41 supplied replies and ten regression cases and records invoice-specific accuracy, usage and latency. Run it with `EMAIL_MODE=disabled` and the configured provider. Use the same request ledger for the baseline and revision, pick a separate output file for each, and use `--resume` to continue an interrupted run.
+
+```powershell
+python -m app.cli.benchmark_replies --output evaluation-results/revision.json --budget evaluation-results/request-ledger.json
+```
+
+Run the command from an environment with `backend` on `PYTHONPATH`, or use the backend container with writable report paths. The shared ledger limits the comparison to 110 provider requests. Gemini receives the fixture data when selected.
+
+The fixture-only Gemini comparison used 110 requests, including eight retries. Among the 46 cases that got a response in both runs, average total tokens fell 4% while median latency rose from 1.29 to 1.67 seconds and p95 rose from 2.62 to 3.90 seconds. Offline replay through the final verifier matched invoice and intent on 45/46 in each run, with zero wrong invoice-intent pairs. One instalment case regressed, and the baseline and revised runs ended with one and four HTTP 503 failures respectively. Final prompt changes for approximate dates and automatic notices still need a fresh live accuracy run before the performance and accuracy gates can be considered met.
 
 View the expected cases without calling a model:
 
@@ -182,3 +194,14 @@ docker compose --env-file .env.smoke -p $project down
 ```
 
 The data remains available in the project's volume.
+
+## Upgrading an existing Compose project
+
+Stop the old `worker` service before rebuilding the project. Use the same Compose project and environment file you normally use. The rebuild runs the database migration and starts the scheduler and reply worker.
+
+```powershell
+docker compose stop worker
+docker compose up --build --detach --wait
+```
+
+Check both worker statuses in Automation. A failed verified reply keeps its reminder hold while it waits for review. Use **Retry job** after resolving a provider or configuration issue, or **Dismiss reply** to release the hold. Check Activity for the recorded action.

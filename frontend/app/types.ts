@@ -73,15 +73,22 @@ export interface FailedJob {
   invoiceNumber?: string | null;
   reason: string;
   retryable: boolean;
+  dismissible?: boolean;
+  affectedInvoices?: string[];
+}
+
+export interface WorkerStatus {
+  lastHeartbeat: string | null;
+  lastSuccess: string | null;
+  state: "online" | "offline" | "degraded";
+  lastError: string | null;
 }
 
 export interface AutomationHealth {
-  worker: {
-    lastHeartbeat: string | null;
-    lastSuccess: string | null;
-    state: "online" | "offline" | "degraded";
-    lastError: string | null;
-  };
+  worker: WorkerStatus;
+  replyWorker?: WorkerStatus;
+  activeReplies?: number;
+  oldestPendingReplySeconds?: number | null;
   pendingReplies: number;
   sentEmails: number;
   failedInbound: number;

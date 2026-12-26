@@ -73,8 +73,30 @@ def _reply_pending(
     address = f"invoice-{invoice.reply_token}@{config.inbound_domain}"
     return bool(session.scalar(sa.select(sa.exists().where(
         InboundEvent.processed_at.is_(None),
-        InboundEvent.received_at >= now - timedelta(minutes=15),
-        sa.or_(linked, recipient.contains([address]), recipient.astext == address),
+        sa.or_(
+            _verified_reply_scope(invoice),
+            sa.and_(
+                InboundEvent.verified_customer_id.is_(None),
+                InboundEvent.received_at >= now - timedelta(minutes=15),
+                sa.or_(linked, recipient.contains([address]), recipient.astext == address),
+            ),
+        ),
+    ))))
+
+
+def _verified_reply_scope(invoice: Invoice):
+    return sa.and_(
+        InboundEvent.verified_customer_id == invoice.customer_id,
+        sa.func.coalesce(
+            InboundEvent.payload["_resolved_ids"],
+            InboundEvent.payload["_verified_match"]["ids"],
+        ).op("@>")(sa.cast([invoice.id], InboundEvent.payload.type)),
+    )
+
+
+def verified_reply_pending(session: Session, invoice: Invoice) -> bool:
+    return bool(session.scalar(sa.select(sa.exists().where(
+        InboundEvent.processed_at.is_(None), _verified_reply_scope(invoice),
     ))))
 
 

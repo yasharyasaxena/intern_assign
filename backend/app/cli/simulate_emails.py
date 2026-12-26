@@ -133,7 +133,19 @@ def save(path, report):
     with NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
         f.write("\n")
-    Path(f.name).replace(path)
+    temporary = Path(f.name)
+    try:
+        for attempt in range(6):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError:
+                # Windows readers can briefly prevent the destination from being replaced.
+                if attempt == 5:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def main():

@@ -19,12 +19,12 @@ HEARTBEAT_TIMEOUT = timedelta(seconds=45)
 CYCLE_WARNING_AFTER = timedelta(minutes=3)
 
 
-def record_worker_health(engine: Engine, now: datetime, **changes) -> None:
+def record_worker_health(engine: Engine, now: datetime, *, worker_id: int = 1, **changes) -> None:
     fields = {"last_heartbeat_at": now, **changes}
     with Session(engine) as session, session.begin():
         session.execute(
             insert(WorkerHealth)
-            .values(id=1, **fields)
+            .values(id=worker_id, **fields)
             .on_conflict_do_update(
                 index_elements=[WorkerHealth.id],
                 set_={
@@ -74,6 +74,6 @@ def _report(engine: Engine, **fields) -> None:
         logger.exception("Worker could not update its health record")
 
 
-def _keep_heartbeat(engine: Engine, stop: Event) -> None:
+def _keep_heartbeat(engine: Engine, stop: Event, worker_id: int = 1) -> None:
     while not stop.wait(HEARTBEAT_SECONDS):
-        _report(engine)
+        _report(engine, worker_id=worker_id)

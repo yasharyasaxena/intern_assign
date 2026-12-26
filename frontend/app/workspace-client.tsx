@@ -88,6 +88,11 @@ export default function WorkspaceClient() {
     await refresh();
   }
 
+  async function dismissReply({ id }: FailedJob) {
+    await api(`automation/jobs/inbound/${encodeURIComponent(id)}/dismiss`, jsonPost());
+    await refresh();
+  }
+
   return (
     <Workspace
       {...data}
@@ -101,6 +106,7 @@ export default function WorkspaceClient() {
       health={health}
       healthError={healthError}
       onRetryJob={retryJob}
+      onDismissReply={dismissReply}
       automationPending={pending}
       automationActionError={actionError}
       onAutomationAction={changeAutomation}

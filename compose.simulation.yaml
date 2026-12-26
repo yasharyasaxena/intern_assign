@@ -24,6 +24,7 @@ services:
       - simulation-data:/var/lib/postgresql/data
   migrate: *simulation
   worker: *simulation
+  reply-worker: *simulation
   backend:
     <<: *simulation
     ports: !override

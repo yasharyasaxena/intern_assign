@@ -9,7 +9,15 @@ from app.models.base import Timestamp, CreatedAt, Base
 
 class InboundEvent(Base):
     __tablename__ = "inbound_events"
-    __table_args__ = (sa.UniqueConstraint("provider", "provider_event_id"),)
+    __table_args__ = (
+        sa.UniqueConstraint("provider", "provider_event_id"),
+        sa.Index("ix_inbound_events_pending", "available_at", "received_at", "id",
+                 postgresql_where=sa.text("processed_at IS NULL AND stage <> 'FAILED'")),
+        sa.Index("ix_inbound_events_lease_expires_at", "lease_expires_at",
+                 postgresql_where=sa.text("claim_token IS NOT NULL")),
+        sa.Index("ix_inbound_events_customer_order", "verified_customer_id", "received_at", "id",
+                 postgresql_where=sa.text("processed_at IS NULL AND verified_customer_id IS NOT NULL")),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     provider: Mapped[str] = mapped_column(sa.String(50))
@@ -20,6 +28,11 @@ class InboundEvent(Base):
     last_error: Mapped[str | None] = mapped_column(sa.Text)
     attempts: Mapped[int] = mapped_column(server_default="0")
     available_at: Mapped[CreatedAt]
+    stage: Mapped[str] = mapped_column(sa.String(16), server_default="RECEIVED")
+    stage_attempts: Mapped[int] = mapped_column(server_default="0")
+    claim_token: Mapped[str | None] = mapped_column(sa.String(32))
+    lease_expires_at: Mapped[Timestamp | None]
+    verified_customer_id: Mapped[int | None] = mapped_column(sa.ForeignKey("customers.id"))
 
 
 class EmailMessage(Base):
@@ -68,6 +81,7 @@ class ReplyAnalysis(Base):
     )
     model: Mapped[str] = mapped_column(sa.String(100))
     result: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    input_fingerprint: Mapped[str | None] = mapped_column(sa.String(64))
     created_at: Mapped[CreatedAt]
 
 

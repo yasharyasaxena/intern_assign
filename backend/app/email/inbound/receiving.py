@@ -51,13 +51,15 @@ def _persist_webhook(event_id: str, data: dict) -> None:
 
 
 class ReceivingError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 def _retrieve(email_id: str) -> dict:
     key = os.getenv("RESEND_RECEIVING_API_KEY") or os.getenv("RESEND_API_KEY")
     if not key:
-        raise ReceivingError("Resend receiving API key is not configured")
+        raise ReceivingError("Resend receiving API key is not configured", retryable=False)
     request = ProviderRequest(
         f"https://api.resend.com/emails/receiving/{quote(email_id, safe='')}",
         headers={"Authorization": f"Bearer {key}", "User-Agent": "followup-agent/1.0"},
@@ -67,7 +69,8 @@ def _retrieve(email_id: str) -> dict:
             data = json.loads(response.read(8 * 1024 * 1024))
     except HTTPError as exc:
         raise ReceivingError(
-            f"Resend receiving request failed with HTTP {exc.code}"
+            f"Resend receiving request failed with HTTP {exc.code}",
+            retryable=exc.code in {408, 429} or 500 <= exc.code < 600,
         ) from exc
     except (URLError, TimeoutError, ValueError) as exc:
         raise ReceivingError(

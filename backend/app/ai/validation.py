@@ -6,13 +6,19 @@ from app.ai.schemas import ClassificationError, INTENTS
 
 
 AMOUNT = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,2})?")
+GROUPED_AMOUNT = re.compile(
+    r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})+,[0-9]{3})(?:\.[0-9]{1,2})?"
+)
 
 
 def _amount(value: object, *, remaining: bool = False) -> str | None:
     if value is None or remaining and value == "remaining":
         return value
-    if isinstance(value, str) and AMOUNT.fullmatch(value) and Decimal(value) > 0:
-        return value
+    if isinstance(value, str):
+        if GROUPED_AMOUNT.fullmatch(value):
+            value = value.replace(",", "")
+        if AMOUNT.fullmatch(value) and Decimal(value) > 0:
+            return value
     raise ClassificationError("Invalid amount in reply classification")
 
 
