@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="244" height="56" viewBox="0 0 244 56" role="img" aria-labelledby="title">
+  <title id="title">Watch the demo on Google Drive</title>
+  <rect x=".5" y=".5" width="243" height="55" rx="12" fill="#102e33" stroke="#34716c"/>
+  <circle cx="29" cy="28" r="17" fill="#83efd2"/>
+  <path d="M25 20.5 36.5 28 25 35.5Z" fill="#102e33"/>
+  <g font-family="Arial, sans-serif">
+    <text x="59" y="26" font-size="17" font-weight="bold" fill="#fff">Watch the demo</text>
+    <text x="59" y="43" font-size="12" fill="#b7dbd6">Opens in Google Drive</text>
+  </g>
+  <path d="M214 33l11-11m-10 0h10v10" fill="none" stroke="#83efd2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

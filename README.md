@@ -2,6 +2,8 @@
 
 Automate overdue invoice reminders, track payment promises, and route disputes and payment claims to a human reviewer.
 
+[![Watch the demo on Google Drive](docs/watch-demo.svg)](https://drive.google.com/file/d/1fdQ7nDjYmAJwrlFroCtUN2n_3JuF59pN/view?usp=sharing)
+
 [Run with real email](#run-with-real-email) · [Local setup](#local-setup) · [Architecture](#architecture) · [Project structure](#project-structure) · [Database](#database-relationships) · [Tests](#testing-and-evaluation) · [Run guide](RUN_GUIDE.md)
 
 A customer replies to the reminder for INV-101 with “I paid this one. I’ll clear INV-102 tomorrow.” The agent opens a payment review for INV-101 and records a dated promise for INV-102. **Only a reviewer can confirm money received.**
